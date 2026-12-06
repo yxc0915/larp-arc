@@ -3235,6 +3235,13 @@ fn create() -> windows::core::Result<Host> {
                 "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
             );
         }
+        let unread = larp_shader::emit::no_live_quads_unread();
+        if !unread.is_empty() {
+            tracing::warn!(
+                ?unread,
+                "LARP_NO_LIVE_QUADS: entries that are no 16-digit shader hash (nor all); the value is read as unset unless all is in it"
+            );
+        }
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
