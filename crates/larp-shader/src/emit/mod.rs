@@ -441,7 +441,8 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// alpha-tested surface can differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
-    /// Not set, or not readable: every such program on an AMD host, none on another.
+    /// Not set, or not readable: every such program on an AMD host under Windows, none on another
+    /// (nor under Wine, [`live_quads_host`]).
     ByHost,
     /// `0`, `off`, `none`.
     None,
@@ -507,7 +508,16 @@ fn no_live_quads() -> &'static NoLiveQuads {
 /// cache's key and the log: `all`, a list of hashes, or nothing. The host's vendor is read
 /// at each call (`set_host_amd`, when the host device is made), not kept.
 pub fn no_live_quads_key() -> Option<String> {
-    no_live_quads().key(lower::host_is_amd())
+    no_live_quads().key(live_quads_host())
+}
+
+/// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD card under Windows only. The
+/// device losses it avoids were AMD's Windows driver's (`amdxc64`); under Wine the programs go
+/// to vkd3d-proton and RADV/ACO, which run the first form, and the other form there gives the
+/// quad partners of killed lanes undefined derivatives (rainbow glass and lamps on an RX 9070 XT
+/// under Proton). As `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES`, measured on Windows only.
+fn live_quads_host() -> bool {
+    lower::host_is_amd() && !on_wine()
 }
 
 /// [`translate`] with every pixel program's killed lanes leaving at the kill, whatever
@@ -530,7 +540,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    if no_live_quads().takes(lower::host_is_amd(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
+    if no_live_quads().takes(live_quads_host(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
