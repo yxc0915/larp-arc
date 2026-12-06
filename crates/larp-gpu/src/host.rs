@@ -3224,6 +3224,17 @@ fn create() -> windows::core::Result<Host> {
                 "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
+        let is_amd = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .is_some_and(|d| d.VendorId == 0x1002);
+        larp_shader::emit::set_host_amd(is_amd);
+        if let Some(programs) = larp_shader::emit::no_live_quads_key() {
+            tracing::info!(
+                programs,
+                "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
+            );
+        }
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }

@@ -88,6 +88,14 @@ fn build() -> &'static [u8; 32] {
             }
             hash.update(&[0]);
         }
+        // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
+        // included (the host device is made by now, as for the fences above): nothing when
+        // it takes no program, so the keys of other hosts stay as they were.
+        if let Some(value) = larp_shader::emit::no_live_quads_key() {
+            hash.update(b"LARP_NO_LIVE_QUADS=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()

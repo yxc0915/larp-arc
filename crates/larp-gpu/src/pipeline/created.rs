@@ -1445,6 +1445,62 @@ mod tests {
         std::hint::black_box(&shared);
     }
 
+    /// Every listed pixel program with a kill whose killed lanes go on with their quad, in
+    /// both forms (`LARP_NO_LIVE_QUADS`): as the translator makes it by default, where the
+    /// kill asks the quad's four lanes (`isHelperLane`, `QuadReadLaneAt`) or every lane
+    /// goes on, and with the lanes leaving at the kill, where no kill does either and the
+    /// program still translates. Names the two programs of issue #353 if the list has them.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn listed_pixel_programs_translate_without_live_quads() {
+        use larp_shader::emit::{live_quad_kills, live_quads_lowered, translate, translate_leaving_at_kills};
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let stored = ListedShaders::new(&bytes);
+        let [mut programs, mut kills, mut asked, mut went_on, mut changed, mut failed] = [0usize; 6];
+        let mut named = Vec::new();
+        for (short, (_, container, _)) in &stored.0 {
+            let n = live_quad_kills(container);
+            if n == 0 {
+                continue;
+            }
+            let Ok(live) = translate(container) else { continue };
+            let [quads, all] = live_quads_lowered();
+            // (One that fell back by itself is in the other form already.)
+            if quads + all == 0 {
+                continue;
+            }
+            programs += 1;
+            kills += n;
+            asked += quads as usize;
+            went_on += all as usize;
+            match translate_leaving_at_kills(container) {
+                Ok(left) => {
+                    assert_eq!(live_quads_lowered(), [0, 0], "{short}: a kill still asks its quad");
+                    changed += usize::from(left.dxil != live.dxil);
+                    if ["c10e7d95d8266d2a", "43fc2af1f70920f1"].contains(&short.as_str()) {
+                        named.push(format!("{short}: {quads} kills ask their quad, {} -> {} bytes", live.dxil.len(), left.dxil.len()));
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    println!("{short}: does not translate with its killed lanes leaving at the kill: {e}");
+                }
+            }
+        }
+        println!(
+            "containers={} pixel programs in the live-quads form={programs} (kills {kills}: {asked} ask their quad, \
+             {went_on} have every lane go on); with the lanes leaving at the kill: {changed} differ, {failed} do not translate",
+            stored.0.len()
+        );
+        for line in &named {
+            println!("{line}");
+        }
+        assert!(programs > 0, "the list has no pixel program in the live-quads form");
+        assert_eq!(failed, 0);
+        assert_eq!(changed, programs, "a program is the same in both forms");
+    }
+
     #[test]
     #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn compare_listed_shader_resolution() {
