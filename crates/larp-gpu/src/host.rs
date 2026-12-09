@@ -2727,9 +2727,72 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
     )
 }
 
+/// What [`shader_caps_refusal`] adds on an Intel adapter that reports no `SV_Barycentrics`
+/// (`intel`: [`is_intel_vendor`]): which cards, why, and what would be needed. Empty otherwise.
+///
+/// Arc A-series cards (Alchemist, Xe-HPG) report `D3D12_OPTIONS3.BarycentricsSupported ==
+/// FALSE` on Windows (an A770 with larp v1.2.6-rc.2 and v1.3.0-rc.1, an A580 with a fork), and
+/// under Proton vkd3d-proton reports the same for them where it gives mesh shaders. Arc
+/// B-series cards (B570, B580) report it and pass. The translator has one form for a pixel
+/// shader that reads barycentric weights or a vertex's own attribute values, and that form
+/// declares `SV_Barycentrics`: with the refusal waived, D3D12 refused 53 of the first ~150
+/// pipelines of a session on an A770 (`0x80070057`), mesh and vertex ones alike, and the
+/// device was lost on the first world submission.
+fn intel_barycentrics_note(missing_barycentrics: bool, intel: bool) -> &'static str {
+    if missing_barycentrics && intel {
+        " On Intel Arc this is the A-series (Alchemist: A380, A580, A750, A770), whose driver reports D3D12_OPTIONS3.BarycentricsSupported = FALSE; the B-series (Battlemage: B570, B580) reports it. No driver or Windows setting turns it on. Running on an A-series card needs a translator form of these pixel shaders without SV_Barycentrics, which this build does not have. LARP_ALLOW_NO_BARYCENTRICS=1 starts anyway, for logs only: every pipeline whose pixel shader needs it is refused and its draws are dropped, so the world does not draw."
+    } else {
+        ""
+    }
+}
+
+/// `LARP_ALLOW_NO_BARYCENTRICS`: a run on a device that reports no `SV_Barycentrics` goes on
+/// instead of stopping. Read once.
+fn allow_no_barycentrics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_ALLOW_NO_BARYCENTRICS"))
+}
+
+/// Whether a refusal is waived by `LARP_ALLOW_NO_BARYCENTRICS` (`allowed`): only one for
+/// `SV_Barycentrics` alone. Missing mesh shaders are never waived.
+fn barycentrics_waived(missing_barycentrics: bool, missing_mesh_shaders: bool, allowed: bool) -> bool {
+    allowed && missing_barycentrics && !missing_mesh_shaders
+}
+
+#[cfg(test)]
+#[test]
+fn barycentrics_refusal_on_intel_names_the_cards_and_the_switch() {
+    let note = intel_barycentrics_note(true, true);
+    for part in ["A-series", "A770", "B-series", "BarycentricsSupported = FALSE", "LARP_ALLOW_NO_BARYCENTRICS=1"] {
+        assert!(note.contains(part), "{part}: {note}");
+    }
+    // Not for another vendor's card, and not when barycentrics are there.
+    assert_eq!(intel_barycentrics_note(true, false), "");
+    assert_eq!(intel_barycentrics_note(false, true), "");
+    assert_eq!(intel_barycentrics_note(false, false), "");
+    // The whole message still says what it said, with the note after it.
+    let whole = format!("{}{}", shader_caps_refusal(true, false, false), note);
+    assert!(whole.starts_with(&shader_caps_refusal(true, false, false)));
+    assert!(whole.contains("SV_Barycentrics") && whole.contains("not a lost device"));
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_missing_sv_barycentrics_alone_is_waived() {
+    assert!(barycentrics_waived(true, false, true));
+    // Not asked for: never.
+    assert!(!barycentrics_waived(true, false, false));
+    // Mesh shaders missing, alone or too: never.
+    assert!(!barycentrics_waived(false, true, true));
+    assert!(!barycentrics_waived(true, true, true));
+    assert!(!barycentrics_waived(false, false, true));
+}
+
 /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
-/// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
+/// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them. A device
+/// missing `SV_Barycentrics` alone goes on with `LARP_ALLOW_NO_BARYCENTRICS=1`
+/// ([`barycentrics_waived`]).
 fn require_shader_caps(device: &ID3D12Device) {
     let barycentrics = barycentrics_supported(device);
     let mesh_shaders = mesh_shaders_supported(device);
@@ -2748,9 +2811,16 @@ fn require_shader_caps(device: &ID3D12Device) {
             missing_barycentrics,
             missing_mesh_shaders,
         } => {
+            let intel = intel_barycentrics_note(missing_barycentrics, is_intel_vendor());
+            if barycentrics_waived(missing_barycentrics, missing_mesh_shaders, allow_no_barycentrics()) {
+                tracing::warn!(
+                    "host device: no SV_Barycentrics, run anyway (LARP_ALLOW_NO_BARYCENTRICS): D3D12 refuses every pipeline whose pixel shader declares it (0x80070057) and their draws are dropped; expect a world that does not draw, or a lost device.{intel}"
+                );
+                return;
+            }
             // The log is the process' stderr, so this one line reaches both.
             tracing::error!(
-                "{}",
+                "{}{intel}",
                 shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
             );
             // A test binary on such a box fails that test instead of leaving.
