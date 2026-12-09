@@ -919,6 +919,11 @@ pub(crate) enum Wait {
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
+    /// Fix for #1156 on Windows Intel Arc: full wait before exposure
+    /// histogram/meter dispatches (`214cae4f6e1ef745`, `e622b718b6d9b057`,
+    /// `bf7d40e70aecfd3f`, `647d1f745d5a8a3a`) where the title's barrier
+    /// names `SHADER_RESOURCE` before and fails to flush prior UAV/RT writes.
+    ExposureBefore,
 }
 
 impl Wait {
@@ -946,6 +951,7 @@ impl Wait {
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::ExposureBefore => Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
     }
 
@@ -957,6 +963,7 @@ impl Wait {
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
             Wait::Dump => "before the dump's copies of the draw above",
+            Wait::ExposureBefore => "fix for #1156: before exposure histogram/meter dispatch",
         }
     }
 
@@ -968,6 +975,7 @@ impl Wait {
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
+            Wait::ExposureBefore => stats::SITE_COPY_BEFORE,
         }
     }
 }
@@ -995,6 +1003,13 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// The title's compute program that sums the auto-exposure histograms: 15 groups adding
 /// with atomics into two 1024-byte buffers (256 bins each).
 pub(crate) const EXPOSURE_SUMS: &str = "214cae4f6e1ef745";
+
+/// Additional auto-exposure histogram and average luminance compute programs whose title
+/// barriers name `SHADER_RESOURCE` before on Windows Intel Arc (`is_intel()`), leaving
+/// prior UAV/RT writes unflushed unless a full compute wait precedes them.
+pub(crate) const EXPOSURE_METER_DEPTH: &str = "e622b718b6d9b057";
+pub(crate) const EXPOSURE_HISTOGRAM: &str = "bf7d40e70aecfd3f";
+pub(crate) const EXPOSURE_METER: &str = "647d1f745d5a8a3a";
 
 /// The program dispatched right before [`EXPOSURE_SUMS`] (one group), which writes the same
 /// two buffers: by its size and views, the one that clears the bins the other adds into.
@@ -1027,6 +1042,22 @@ fn exposure_waits(asked: Option<bool>, intel: bool, hash: &str) -> bool {
     asked.unwrap_or(intel) && hash.eq_ignore_ascii_case(EXPOSURE_SUMS)
 }
 
+/// Whether a dispatch of `hash` on native Windows Intel Arc (`windows_intel`:
+/// `crate::host::is_intel()`) gets [`Wait::ExposureBefore`] ahead of it (unless
+/// `LARP_EXPOSURE_WAIT=0` explicitly turns exposure waits off).
+fn windows_intel_exposure_waits(asked: Option<bool>, windows_intel: bool, hash: &str) -> bool {
+    windows_intel
+        && asked != Some(false)
+        && [
+            EXPOSURE_SUMS,
+            EXPOSURE_METER_DEPTH,
+            EXPOSURE_HISTOGRAM,
+            EXPOSURE_METER,
+        ]
+        .iter()
+        .any(|h| hash.eq_ignore_ascii_case(h))
+}
+
 /// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_WAIT`] where
 /// [`exposure_waits`] says so, nothing otherwise.
 ///
@@ -1042,7 +1073,12 @@ fn exposure_waits(asked: Option<bool>, intel: bool, hash: &str) -> bool {
 /// everything ([`FULL`]); this one names the compute stage and unordered access only.
 /// About one barrier a frame. Why the console needs none there is not known.
 pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
-    if !exposure_waits(exposure_wait_asked(), crate::host::is_intel_vendor(), hash) {
+    let asked = exposure_wait_asked();
+    if windows_intel_exposure_waits(asked, crate::host::is_intel(), hash) {
+        wait(list, Wait::ExposureBefore);
+        return;
+    }
+    if !exposure_waits(asked, crate::host::is_intel_vendor(), hash) {
         return;
     }
     list.noted_barrier();
@@ -1716,6 +1752,28 @@ mod tests {
         assert!(EXPOSURE_WAIT.known());
         assert!(!EXPOSURE_WAIT.orders_indirect());
         assert_ne!(EXPOSURE_WAIT, FULL);
+    }
+
+    #[test]
+    fn windows_intel_exposure_before_covers_histogram_and_meter_programs() {
+        let g = Wait::ExposureBefore.global();
+        assert_eq!(g.sync, [SYNC_ALL, SYNC_COMPUTE_SHADING]);
+        assert_eq!(g.access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert!(g.global_takes());
+        assert!(g.known());
+        for hash in [
+            EXPOSURE_SUMS,
+            EXPOSURE_METER_DEPTH,
+            EXPOSURE_HISTOGRAM,
+            EXPOSURE_METER,
+            "E622B718B6D9B057",
+        ] {
+            assert!(windows_intel_exposure_waits(None, true, hash));
+            assert!(windows_intel_exposure_waits(Some(true), true, hash));
+            assert!(!windows_intel_exposure_waits(Some(false), true, hash));
+            assert!(!windows_intel_exposure_waits(None, false, hash));
+        }
+        assert!(!windows_intel_exposure_waits(None, true, EXPOSURE_CLEARS));
     }
 
     #[test]

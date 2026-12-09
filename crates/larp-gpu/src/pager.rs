@@ -166,25 +166,30 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The pool budget to lower the title's to: the launch's own where it asked
-/// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget,
-/// else none (the title's stands). The classification is by the adapter's
-/// physical memory, not the process budget (which moves with other
-/// processes and `--card-budget`): a large card under pressure is not a
-/// small card. The title's budgets are sized for a console's memory and
-/// it asks the system nothing, so on an 8 GB card the unasked-for budget
-/// streams past what the card can hold beside the title's other memory
-/// and the layer's own heaps; a third leaves that memory its room while
-/// staying near the 2500 MB the setup guide recommends there.
+/// for one, else — on a card whose dedicated memory is under 10 GiB, or an
+/// Intel Arc card under 13 GiB (whose Windows D3D12 driver holds ~1.8 GiB
+/// outside the layer's pools and whose WDDM shared budget drops near 7.3 GiB)
+/// — a third of the smaller of that and the process's current card budget
+/// (capped at 2,730 MiB on 10–12 GiB Intel Arc cards), else none (the title's
+/// stands). The classification is by the adapter's physical memory, not the
+/// process budget (which moves with other processes and `--card-budget`): a
+/// large card under pressure is not a small card.
 /// [`lower_budget`] still only ever lowers.
-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64, is_intel: bool) -> u64 {
     if asked != 0 {
         return asked;
     }
-    if physical == 0 || physical >= (10 << 30) {
+    let intel_12g = is_intel && physical < (13 << 30);
+    if physical == 0 || (physical >= (10 << 30) && !intel_12g) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let third = process_budget.min(physical) / 3;
+    let capped = if is_intel && physical >= (10 << 30) {
+        third.min(2730 << 20)
+    } else {
+        third
+    };
+    capped & !0xFFFF
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -232,7 +237,7 @@ fn lower_budget() {
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
+    let asked = auto_stream_budget(asked, process, physical, crate::host::is_intel());
     if asked == 0 {
         return;
     }
@@ -1303,22 +1308,27 @@ mod tests {
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
         const MIB: u64 = 1 << 20;
         // An asked-for budget always stands, whatever the card.
-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
-        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
+        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
+        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
+        assert_eq!(auto_stream_budget(2000 * MIB, 12 << 30, 12 << 30, true), 2000 * MIB);
         // No ask: a third of the smaller of process budget and the adapter's
         // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30, false), 2 << 30);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30, false), 0);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30, false), 0);
         // At and above the physical gate, and with either figure unknown,
-        // nothing is asked for.
-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 0, 0), 0);
-        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+        // nothing is asked for on non-Intel cards; 10–12 GiB Intel Arc cards
+        // cap at 2,730 MiB while 16 GiB Intel Arc cards stay uncapped.
+        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30, false), 0);
+        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30, false), 0);
+        assert_eq!(auto_stream_budget(0, 11349 * MIB, 12118 * MIB, true), 2730 * MIB);
+        assert_eq!(auto_stream_budget(0, 6000 * MIB, 12118 * MIB, true), (2000 * MIB) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, 15 << 30, 16 << 30, true), 0);
+        assert_eq!(auto_stream_budget(0, 0, 0, false), 0);
+        assert_eq!(auto_stream_budget(0, 8 << 30, 0, true), 0);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

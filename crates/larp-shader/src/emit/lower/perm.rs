@@ -60,6 +60,38 @@ impl Lower<'_> {
                 Byte::Ones => ones |= at,
             }
         }
+        if crate::emit::host_is_intel() && moves.len() >= 2 && signs.is_empty() {
+            // Intel IGC (32.0.101.x on Xe2) miscompiles `llvm.bswap` idioms
+            // matched from multi-byte shift/mask trees (`0x04050607`,
+            // `0x00010203`, `0x05040706`), duplicating the low byte into the
+            // high result byte. Extract shifted bytes via DXIL `Ubfe` (opcode
+            // 52) so LLVM `InstCombine` does not fold the OR tree into `bswap`.
+            let i32t = self.s.t.i32;
+            let k8 = self.s.m.i32(8);
+            let mut parts = Vec::with_capacity(5);
+            for i in 0..4u32 {
+                if let Byte::Data(src, j) = byte(sel >> (8 * i) & 0xFF) {
+                    let x = if src { a } else { b };
+                    let off = self.s.m.i32(8 * j);
+                    let mut bfe =
+                        self.s
+                            .op(c, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k8, off, x]);
+                    if i > 0 {
+                        let sh = self.s.m.i32(8 * i);
+                        bfe = self.s.m.bin(c, Bin::Shl, bfe, sh);
+                    }
+                    parts.push(bfe);
+                }
+            }
+            if ones != 0 || parts.is_empty() {
+                parts.push(self.s.m.i32(ones));
+            }
+            let mut r = parts[0];
+            for &p in &parts[1..] {
+                r = self.s.m.bin(c, Bin::Or, r, p);
+            }
+            return r;
+        }
         let mut parts = Vec::new();
         for (src, shift, mask) in moves {
             let x = if src { a } else { b };
@@ -704,6 +736,10 @@ mod tests {
                 }
                 out
             }
+
+            // Detect Intel hardware adapter before lowering so Intel IGC DXIL
+            // workarounds are active when `build_cs` runs on an Intel GPU.
+            let _ = Host::new();
 
             let dyn_shader = build_cs(&vop3(0x344, 0, vgpr(1), vgpr(2), vgpr(3)));
             assert_eq!(

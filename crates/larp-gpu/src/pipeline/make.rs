@@ -260,7 +260,11 @@ impl Pending {
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            if crate::host::is_intel() {
+                crate::host::retire(made);
+            } else {
+                drop(made);
+            }
         }
         {
             let (lock, done) = &DONE;

@@ -1456,10 +1456,10 @@ mod tests {
         use larp_shader::emit::{live_quad_kills, live_quads_lowered, translate, translate_leaving_at_kills};
         let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
         let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
-        let stored = ListedShaders::new(&bytes);
+        let (stored, _) = ListedShaders::new(&bytes);
         let [mut programs, mut kills, mut asked, mut went_on, mut changed, mut failed] = [0usize; 6];
         let mut named = Vec::new();
-        for (short, (_, container, _)) in &stored.0 {
+        for (&short, (_, container, _)) in &stored.0 {
             let n = live_quad_kills(container);
             if n == 0 {
                 continue;
@@ -1476,15 +1476,15 @@ mod tests {
             went_on += all as usize;
             match translate_leaving_at_kills(container) {
                 Ok(left) => {
-                    assert_eq!(live_quads_lowered(), [0, 0], "{short}: a kill still asks its quad");
+                    assert_eq!(live_quads_lowered(), [0, 0], "{short:016x}: a kill still asks its quad");
                     changed += usize::from(left.dxil != live.dxil);
-                    if ["c10e7d95d8266d2a", "43fc2af1f70920f1"].contains(&short.as_str()) {
-                        named.push(format!("{short}: {quads} kills ask their quad, {} -> {} bytes", live.dxil.len(), left.dxil.len()));
+                    if [0xc10e_7d95_d826_6d2a, 0x43fc_2af1_f709_20f1].contains(&short) {
+                        named.push(format!("{short:016x}: {quads} kills ask their quad, {} -> {} bytes", live.dxil.len(), left.dxil.len()));
                     }
                 }
                 Err(e) => {
                     failed += 1;
-                    println!("{short}: does not translate with its killed lanes leaving at the kill: {e}");
+                    println!("{short:016x}: does not translate with its killed lanes leaving at the kill: {e}");
                 }
             }
         }

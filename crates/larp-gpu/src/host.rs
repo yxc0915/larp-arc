@@ -3772,6 +3772,14 @@ pub(crate) struct HostList {
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
     notes: Mutex<Vec<Note>>,
+    /// True on Intel Arc under Windows (`is_intel()`) so `Drop` parks closed
+    /// command lists after allocator leases reset instead of calling final COM
+    /// `Release()` on command memory (#1237 / #2246).
+    keep_on_intel: bool,
+    /// True on Intel Arc while the last graphics pipeline bound on this list is
+    /// a mesh-shader PSO, so switching to compute or closing the list binds
+    /// [`mesh_rest_pso`] to clear `3DSTATE_MESH_CONTROL` (#2246).
+    mesh_active: std::sync::atomic::AtomicBool,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
@@ -4067,6 +4075,54 @@ impl PlanePass {
             Ok((root, pipeline))
         }
     }
+}
+
+/// Minimal vertex-shader resting PSO bound on Intel Arc (`is_intel()`) when a
+/// command list leaves a mesh-shader pipeline for compute work or closes, so
+/// `3DSTATE_MESH_CONTROL` does not remain active across `STATE_BASE_ADDRESS` /
+/// batch-buffer boundaries (#2246).
+pub(crate) fn mesh_rest_pso() -> Option<&'static ID3D12PipelineState> {
+    if !is_intel() {
+        return None;
+    }
+    static MESH_REST: OnceLock<Option<(ID3D12RootSignature, ID3D12PipelineState)>> = OnceLock::new();
+    MESH_REST
+        .get_or_init(|| {
+            use windows::core::s;
+            let device = &host()?.device;
+            let vs = compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1")).ok()?;
+            let code = D3D12_SHADER_BYTECODE {
+                pShaderBytecode: vs.as_ptr().cast(),
+                BytecodeLength: vs.len(),
+            };
+            // SAFETY: valid minimal VS-only graphics PSO with no RTV/DSV targets.
+            unsafe {
+                let root = root_signature_from_params(device, &[]).ok()?;
+                let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    VS: code,
+                    SampleMask: u32::MAX,
+                    RasterizerState: D3D12_RASTERIZER_DESC {
+                        FillMode: D3D12_FILL_MODE_SOLID,
+                        CullMode: D3D12_CULL_MODE_NONE,
+                        DepthClipEnable: true.into(),
+                        ..Default::default()
+                    },
+                    DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                        DepthEnable: false.into(),
+                        StencilEnable: false.into(),
+                        ..Default::default()
+                    },
+                    PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc).ok()?;
+                Some((root, pso))
+            }
+        })
+        .as_ref()
+        .map(|(_, pso)| pso)
 }
 
 /// Records into `list` the pass that draws `plane`, the twin of the depth
@@ -8214,6 +8270,8 @@ impl Host {
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
+                keep_on_intel: is_intel(),
+                mesh_active: std::sync::atomic::AtomicBool::new(false),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
@@ -12194,6 +12252,12 @@ impl HostList {
         self.deferred().at_close.run(true);
         // After everything else the list records.
         self.own_back();
+        if self.take_mesh_active()
+            && let Some(rest) = mesh_rest_pso()
+        {
+            // SAFETY: an open direct command list; resets 3D mesh pipeline state before Close.
+            unsafe { self.list.SetPipelineState(rest) };
+        }
         crate::cardzones::close(self);
         let open = self.pix_depth.swap(0, Ordering::Relaxed);
         for _ in 0..open {
@@ -12260,6 +12324,61 @@ impl HostList {
         self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
     }
 
+    pub(crate) fn set_mesh_active(&self, active: bool) {
+        self.mesh_active.store(active, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_mesh_active(&self) -> bool {
+        self.mesh_active.swap(false, Ordering::Relaxed)
+    }
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        if !self.keep_on_intel {
+            return;
+        }
+        let leases = std::mem::take(self.leases.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let rec = |side: usize| leases[side].as_ref().is_some_and(|l| l.is_recording());
+        let [r0, r1, r2] = [rec(LEASE_LIST), rec(LEASE_PRELUDE), rec(LEASE_BEHIND)];
+        let prelude = self.prelude.take().flatten();
+        let behind = self.behind.take().flatten();
+        // Close any still-recording list FIRST, then release all allocator
+        // leases (`Lease::drop` -> `allocator.Reset()`) BEFORE parking the
+        // command lists, so `allocator.Reset()` finishes cleanly and no other
+        // thread ever races `list.Reset(...)` while `self.list` / `self.list7`
+        // drop (#1237 / #2246).
+        if r0 {
+            // SAFETY: closing an abandoned recording list before returning its lease.
+            let _ = unsafe { self.list.Close() };
+        }
+        if let Some(p) = &prelude
+            && r1
+        {
+            // SAFETY: as above.
+            let _ = unsafe { p.Close() };
+        }
+        if let Some(b) = &behind
+            && r2
+        {
+            // SAFETY: as above.
+            let _ = unsafe { b.Close() };
+        }
+        for l in leases.into_iter().flatten() {
+            l.closed();
+        }
+        crate::allocators::park_direct_list(self.list.clone());
+        if let Some(prelude) = prelude {
+            crate::allocators::park_direct_list(prelude);
+        }
+        if let Some(behind) = behind {
+            crate::allocators::park_direct_list(behind);
+        }
+    }
+}
+
+impl HostList {
+
     /// Opens `list` (this list, its prelude or its list behind: `side`, a
     /// place in [`HostList::leases`]) on one of this thread's allocators;
     /// the side's last recording gives its allocator back first. Only once
@@ -12316,6 +12435,7 @@ impl HostList {
             (c.1, c.2) = (0, false);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.mesh_active.store(false, Ordering::Relaxed);
         self.pix_depth.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -18559,7 +18679,12 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        matches!(
+            *op,
+            D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER | D3D12_AUTO_BREADCRUMB_OP_BARRIER
+        )
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -19740,6 +19865,8 @@ pub(crate) mod pix_test_support {
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
             notes: Mutex::default(),
+            keep_on_intel: false,
+            mesh_active: std::sync::atomic::AtomicBool::new(false),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
             stamps: OnceLock::new(),
@@ -19883,5 +20010,29 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+
+    #[test]
+    fn in_flight_bounds_commands_across_enhanced_barriers() {
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+            D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT,
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED,
+        ];
+        let markers = vec![
+            (0, "earlier compute".to_owned()),
+            (3, "mesh indirect".to_owned()),
+            (6, "later draw".to_owned()),
+        ];
+        let text = in_flight(&history, &markers, 4);
+        assert!(text.contains("commands 3..5 between its barriers:"), "{text}");
+        assert!(text.contains("command 4 (op 5): mesh indirect"), "{text}");
+        assert!(!text.contains("earlier compute"), "{text}");
+        assert!(!text.contains("later draw"), "{text}");
     }
 }

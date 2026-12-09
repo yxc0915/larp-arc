@@ -1807,10 +1807,12 @@ mod gpu {
     /// An atomic through a view the program picks from the heap is a typed
     /// one at the element where the host's table marks the slot's view as
     /// one of a 32-bit integer format (a typed view on the host, unsigned
-    /// or signed as the table says), raw
-    /// elsewhere; one through the table's view stays raw alone.
+    /// or signed as the table says), raw elsewhere; on non-Intel hosts one
+    /// through the table's view stays raw alone, while on Intel Xe2 hosts
+    /// descriptor-table atomics also dispatch typed through integer views.
     #[test]
     fn heap_atomics_go_typed_through_integer_views_and_raw_elsewhere() {
+        let was = lower::TEST_HOST_INTEL.replace(Some(false));
         for (op, name) in [(0x32, "atomicBinOp.i32"), (0x31, "atomicCompareExchange.i32")] {
             let ops = atomic_ops(op, true);
             for handle in ["handle 0x100a 0x105", "handle 0x100a 0x104"] {
@@ -1824,6 +1826,27 @@ mod gpu {
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
+        lower::TEST_HOST_INTEL.set(Some(true));
+        for (op, name) in [(0x32, "atomicBinOp.i32"), (0x31, "atomicCompareExchange.i32")] {
+            for heap in [true, false] {
+                let ops = atomic_ops(op, heap);
+                for handle in ["handle 0x100a 0x105", "handle 0x100a 0x104"] {
+                    let typed = after(&ops, handle);
+                    assert_eq!(
+                        typed.iter().find(|o| o.starts_with("atomic")),
+                        Some(&name),
+                        "intel heap={heap} {handle}: {ops:?}"
+                    );
+                }
+                assert_eq!(
+                    ops.iter().filter(|o| *o == name).count(),
+                    3,
+                    "intel heap={heap} two typed and a raw {name}: {ops:?}"
+                );
+                assert!(ops.iter().any(|o| o == "handle 0x100b 0x0"), "intel heap={heap} the raw handle: {ops:?}");
+            }
+        }
+        lower::TEST_HOST_INTEL.set(was);
     }
 
     #[test]

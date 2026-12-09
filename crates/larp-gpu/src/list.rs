@@ -131,6 +131,9 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    /// Draws, dispatches and indirect executions recorded in the active
+    /// [`HostList`] part on Intel Arc (`maybe_cut_for_intel`, #2246).
+    commands_in_part: std::sync::atomic::AtomicU32,
     /// Open PIX `BeginEvent` names and overflow count currently active on this
     /// title list, kept when `pix::forward_enabled()` so host list splits
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
@@ -291,7 +294,8 @@ unsafe impl Send for Idle {}
 /// command allocators and two lists, and for four in ten a budget and an
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
 /// graphics kernel's time to free them).
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+static IDLE: std::sync::Mutex<(std::collections::VecDeque<Idle>, u64)> =
+    std::sync::Mutex::new((std::collections::VecDeque::new(), 0));
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
@@ -319,7 +323,14 @@ fn spare_state() -> crate::draw::State {
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
 fn idle_list() -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    // On Intel Arc (#2246), rotate idle host lists FIFO so a just-landed list's
+    // `Heap32[0]` metadata cools across frames before `Reset()`.
+    let entry = if crate::host::is_intel() {
+        idle.0.pop_front()
+    } else {
+        idle.0.pop_back()
+    };
+    let Idle(list, bytes) = entry?;
     idle.1 -= bytes;
     Some(list)
 }
@@ -400,7 +411,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             for (host, bytes) in to_idle {
                 if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-                    idle.0.push(Idle(host, bytes));
+                    idle.0.push_back(Idle(host, bytes));
                     idle.1 += bytes;
                 } else {
                     #[cfg(feature = "diagnostics")]
@@ -437,7 +448,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            idle.0.push_back(Idle(host, bytes));
             idle.1 += bytes;
         } else {
             #[cfg(feature = "diagnostics")]
@@ -511,6 +522,7 @@ fn cut_with(
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
         list.earlier.push(Part { waits, host: done });
     }
+    list.commands_in_part.store(0, std::sync::atomic::Ordering::Relaxed);
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         list.state
@@ -633,6 +645,7 @@ fn end_at_write_with(
         let waits = std::mem::take(&mut list.gate);
         list.earlier.push(Part { waits, host: done });
     }
+    list.commands_in_part.store(0, std::sync::atomic::Ordering::Relaxed);
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         list.state
@@ -643,6 +656,73 @@ fn end_at_write_with(
         replay_open_pix_if(list, host, forward_pix);
     }
     write(WRITE_ENDED);
+}
+
+/// Maximum draws / dispatches / indirect executions per [`HostList`] part on
+/// Intel Arc under Windows (#2246). Each draw/indirect consumes ~800-1024 bytes
+/// of `Heap32[0]` `GSH` Dynamic State, reaching the faulting `0xf000` last page
+/// of a 64 KiB chunk at ~66-76 commands; cutting at 48 keeps every part safely
+/// inside the lower pages of its own dedicated allocator's chunk.
+const INTEL_PART_COMMANDS: u32 = 48;
+
+fn maybe_cut_for_intel(this: This) {
+    if !crate::host::is_intel() {
+        return;
+    }
+    cut_part_at_limit_with(
+        this,
+        INTEL_PART_COMMANDS,
+        crate::pix::forward_enabled(),
+        fresh_list,
+    );
+}
+
+fn cut_part_at_limit_with(
+    this: This,
+    limit: u32,
+    forward_pix: bool,
+    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let prev = list
+        .commands_in_part
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if prev < limit {
+        return;
+    }
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    if current.untouched() {
+        list.commands_in_part
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    let Some(fresh) = make_fresh() else {
+        return;
+    };
+    list.commands_in_part
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    crate::descriptor::host::clear_list_memo(std::ptr::from_ref(current) as usize);
+    let open = crate::query::hand_over(current);
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+        crate::query::take_over(host, open);
+        replay_open_pix_if(list, host, forward_pix);
+    }
 }
 
 /// Whether title list `list` recorded a wait for a memory value: then a
@@ -931,6 +1011,7 @@ fn new_list(
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        commands_in_part: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
@@ -988,6 +1069,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+        list.commands_in_part.store(0, std::sync::atomic::Ordering::Relaxed);
         list.open_events
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
@@ -2313,6 +2395,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        super::maybe_cut_for_intel(this);
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
@@ -2320,11 +2403,13 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
+        super::maybe_cut_for_intel(this);
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
+        super::maybe_cut_for_intel(this);
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -2336,6 +2421,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
+        super::maybe_cut_for_intel(this);
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
@@ -2355,6 +2441,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
+        super::maybe_cut_for_intel(this);
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
@@ -2367,6 +2454,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        super::maybe_cut_for_intel(this);
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
@@ -2412,6 +2500,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        maybe_cut_for_intel(this);
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
@@ -2986,6 +3075,7 @@ mod pix_table_tests {
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
+            commands_in_part: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
         })
     }
@@ -3219,5 +3309,42 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+
+    #[test]
+    fn cut_part_at_limit_splits_touched_host_list_and_preserves_pix_scopes() {
+        let (part0, log0) = mock_host_list();
+        let mut list = test_list(part0);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        apply_pix_marker_if(this, marker(EventKind::BeginEvent, "Pass"), true);
+        let mut scratch_word: u64 = 0;
+        let scratch_addr = (&raw mut scratch_word) as u64;
+        list.host
+            .as_ref()
+            .unwrap()
+            .defer_write(scratch_addr as *mut u8, Written::Value(1), 4);
+        assert!(!list.host.as_ref().unwrap().untouched());
+
+        // Commands 1 and 2 stay in part 0 (`limit = 2`).
+        cut_part_at_limit_with(this, 2, true, || {
+            panic!("must not cut before reaching limit");
+        });
+        cut_part_at_limit_with(this, 2, true, || {
+            panic!("must not cut on the limit-th command itself");
+        });
+        assert_eq!(list.earlier.len(), 0);
+
+        // Command 3 cuts part 0 -> `earlier` and opens `part1` with count reset to 1.
+        let (part1, log1) = mock_host_list();
+        cut_part_at_limit_with(this, 2, true, || Some(part1));
+        assert_eq!(list.earlier.len(), 1);
+        assert!(list.earlier[0].waits.is_empty());
+        assert_eq!(
+            list.commands_in_part.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(list.host.as_ref().unwrap().pix_depth(), 1);
+        log0.assert_no_failures();
+        log1.assert_no_failures();
     }
 }

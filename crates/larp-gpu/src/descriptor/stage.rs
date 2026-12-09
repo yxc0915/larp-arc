@@ -175,6 +175,8 @@ struct Heap {
     next: Apart<AtomicU32>,
     /// The heap's table of raw view shifts (`super::host::write_shift`).
     shifts: Option<Arc<super::host::Shifts>>,
+    /// The heap's table of element strides and typed integer flags (`super::host::write_stride`).
+    strides: Option<Arc<super::host::Strides>>,
     /// Slots given back.
     free: Apart<Mutex<Vec<u32>>>,
     /// Of each staging slot, the serial of the set of views of per-frame
@@ -208,6 +210,7 @@ pub(crate) fn use_region(
     base: u32,
     slots: u32,
     shifts: Option<Arc<super::host::Shifts>>,
+    strides: Option<Arc<super::host::Strides>>,
 ) {
     let made = REGION.set(Heap {
         _heap: heap.clone(),
@@ -215,6 +218,7 @@ pub(crate) fn use_region(
         step: step as usize,
         next: Apart(AtomicU32::new(0)),
         shifts,
+        strides,
         free: Apart(Mutex::new(Vec::new())),
         base,
         slots,
@@ -1751,7 +1755,10 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // the heap's table of shifts.
     let resource = match super::host::make(&view, at) {
         Some((resource, shift)) => {
+            let stride_word = super::host::view_stride_word(&view);
+            let shift = super::host::shift_for_stride(shift, stride_word);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
+            super::host::write_stride(heap.strides.as_deref(), heap.base + slot, stride_word);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
                 crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
@@ -1763,6 +1770,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         None if null => {
             super::host::null_for(&view, at);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
+            super::host::write_stride(
+                heap.strides.as_deref(),
+                heap.base + slot,
+                super::host::null_stride_word(&view),
+            );
             None
         }
         None => {
@@ -1999,7 +2011,10 @@ impl Mine {
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
         };
+        let stride_word = super::host::view_stride_word(&view);
+        let shift = super::host::shift_for_stride(shift, stride_word);
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
+        super::host::write_stride(heap.strides.as_deref(), heap.base + slot, stride_word);
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");

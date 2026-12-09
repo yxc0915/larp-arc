@@ -32,10 +32,6 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::native::RootType;
 
-/// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
-/// `larp-gpu::rt` contain triangle geometry only (no procedural AABBs), so
-/// setting this static flag lets the GPU driver/RT cores take the hardware
-/// triangle-only traversal fast path.
 const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 
 /// What [`Lower::ray_query`] gives.
@@ -419,14 +415,51 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
-        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
-        let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
-        let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
-        let fields = self.query_fields(d, rq, true);
-        // (for the samples: the geometry index itself)
-        let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
+        // Per the DXR 1.1 specification, hit-only Committed*() getters are
+        // undefined when CommittedStatus() == COMMITTED_NOTHING. On Windows Intel
+        // Xe2 (`igc-default64.dll`), those getters dereference `MemHit`'s leaf/instance
+        // GPU virtual address pointers directly and hang the EU (`0x887A0006`) on ray
+        // misses unless guarded by a real control-flow branch on `hit`.
+        let (t, front, geometry, bary, fields) = if crate::emit::host_is_intel() {
+            let (on_hit, after_hit) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(d, Term::CondBr(hit, on_hit, after_hit));
+            let t_hit = self.s.op(on_hit, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+            let front_hit = self.s.op(on_hit, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+            let bary_hit = needs_bary.then(|| self.query_barycentrics(on_hit, rq, true));
+            let fields_hit = self.query_fields(on_hit, rq, true);
+            let geom_hit = self.s.op(on_hit, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+            self.s.m.terminate(on_hit, Term::Br(after_hit));
+            self.cur = after_hit;
+            let make_phi = |m: &mut crate::emit::bitcode::Module, ty, hv, dv| {
+                let p = m.phi(after_hit, ty);
+                m.set_phi(p, vec![(hv, on_hit), (dv, d)]);
+                p
+            };
+            let t = make_phi(&mut self.s.m, f32t, t_hit, no_t);
+            let front = make_phi(&mut self.s.m, i1, front_hit, fls);
+            let geometry = make_phi(&mut self.s.m, i32t, geom_hit, zero);
+            let bary = bary_hit.map(|[bi, bj]| {
+                [
+                    make_phi(&mut self.s.m, f32t, bi, no_t),
+                    make_phi(&mut self.s.m, f32t, bj, no_t),
+                ]
+            });
+            let fields: Vec<V> = fields_hit
+                .into_iter()
+                .map(|v| make_phi(&mut self.s.m, i32t, v, zero))
+                .collect();
+            (t, front, geometry, bary, fields)
+        } else {
+            let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+            let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+            let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
+            let fields = self.query_fields(d, rq, true);
+            // (for the samples: the geometry index itself)
+            let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+            (t, front, geometry, bary, fields)
+        };
         let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
         values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
         values.extend(fields.iter().map(|&v| (v, zero)));

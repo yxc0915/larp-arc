@@ -584,6 +584,10 @@ struct Lower<'a> {
     /// With `split_lds`: the meetings left out where no LDS write can lie since the halves last
     /// met ([`lds_left_out`]).
     lds_left: LdsLeft,
+    /// On Intel Arc compute shaders without `split_lds`: coalesced `TGSM_FENCE` (`dx.op.barrier`
+    /// mode `8`, no group sync) sites separating unfenced intra-wave LDS writes from subsequent
+    /// LDS reads ([`intel_cs_lds_fences`]). Empty on non-Intel and in all non-compute stages.
+    intel_cs_lds: IntelCsLdsFences,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
@@ -2166,6 +2170,128 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
     left
 }
 
+/// Coalesced intra-wave SLM memory fences (`dx.op.barrier` mode `8`, `TGSM_FENCE` without
+/// `SYNC_THREAD_GROUP`) for Intel Xe2 compute shaders (`StageIo::Cs` only, never mesh shaders).
+///
+/// On Intel Xe2 (`WaveLaneCountMin = 16`, `WaveSize(32)`), a 32-lane wave executes across two
+/// 16-lane EU sub-threads (`0..15` and `16..31`). Where a compute program communicates across
+/// those lanes via LDS without an `s_barrier` (`LdsUse::Barrier`, which already emits `1 | 8`),
+/// we emit one `TGSM_FENCE` after the last unfenced `LdsUse::Write` before a read and one
+/// before the first `LdsUse::Read` after an unfenced write. Programs that synchronize LDS with
+/// `s_barrier` emit zero extra barriers.
+#[derive(Default)]
+struct IntelCsLdsFences {
+    before_read: HashSet<(usize, usize)>,
+    after_write: HashSet<(usize, usize)>,
+}
+
+fn intel_cs_lds_fences(p: &Program, st: &Structured) -> IntelCsLdsFences {
+    let n = p.blocks.len().min(st.exits.len());
+    if n == 0 {
+        return IntelCsLdsFences::default();
+    }
+    let inside: Vec<HashSet<usize>> = (0..n)
+        .map(|b| {
+            super::wave::sections(p, b).iter().flat_map(|(&start, sec)| start + 1..sec.end).collect()
+        })
+        .collect();
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    // Forward fixpoint: whether an unfenced LDS write can reach block `b` without passing
+    // through `s_barrier` or an already-fenced `ds_read`.
+    let walk_fwd = |b: usize, mut dirty: bool, mut out: Option<&mut HashSet<(usize, usize)>>| -> bool {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let lowered = !inside[b].contains(&i);
+            match lds_use(inst) {
+                LdsUse::Write => dirty = true,
+                LdsUse::Read if lowered => {
+                    if dirty {
+                        if let Some(s) = out.as_deref_mut() {
+                            s.insert((b, i));
+                        }
+                        dirty = false;
+                    }
+                }
+                LdsUse::Barrier if lowered => dirty = false,
+                _ => {}
+            }
+        }
+        dirty
+    };
+    let mut dirty_in = vec![false; n];
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            if !walk_fwd(b, dirty_in[b], None) {
+                continue;
+            }
+            for t in succ(b) {
+                if t < n && !dirty_in[t] {
+                    dirty_in[t] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut fences = IntelCsLdsFences::default();
+    for b in 0..n {
+        walk_fwd(b, dirty_in[b], Some(&mut fences.before_read));
+    }
+    if fences.before_read.is_empty() {
+        return fences;
+    }
+    // Backward fixpoint: whether an `LdsUse::Read` can be reached from block `b`'s exit without
+    // passing through `s_barrier` or a later `LdsUse::Write`.
+    let walk_bwd = |b: usize, mut read_ahead: bool, mut out: Option<&mut HashSet<(usize, usize)>>| -> bool {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate().rev() {
+            let lowered = !inside[b].contains(&i);
+            match lds_use(inst) {
+                LdsUse::Read if lowered => read_ahead = true,
+                LdsUse::Write if lowered => {
+                    if read_ahead {
+                        if let Some(s) = out.as_deref_mut() {
+                            s.insert((b, i));
+                        }
+                        read_ahead = false;
+                    }
+                }
+                LdsUse::Barrier if lowered => read_ahead = false,
+                _ => {}
+            }
+        }
+        read_ahead
+    };
+    let mut read_out = vec![false; n];
+    let mut read_in = vec![false; n];
+    loop {
+        let mut changed = false;
+        for b in (0..n).rev() {
+            let out_b = succ(b).into_iter().any(|t| t < n && read_in[t]);
+            read_out[b] = out_b;
+            let in_b = walk_bwd(b, out_b, None);
+            if in_b != read_in[b] {
+                read_in[b] = in_b;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for b in 0..n {
+        walk_bwd(b, read_out[b], Some(&mut fences.after_write));
+    }
+    fences
+}
+
 /// The value of the lanes' numbers (0..63) in a console wave64 compute program whose thread
 /// group is one console wave in a row (64 x 1 x 1: the thread id's x on entry, `v0`), where
 /// `by_hash` asks for it (`by_hash::HALF_WAVE_LDS`).
@@ -2299,15 +2425,24 @@ pub(super) fn host_is_amd() -> bool {
 
 static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`), for the one
-/// default that follows it: `LARP_NO_LIVE_QUADS` under Windows (`super::live_quads_host`).
-/// Nothing else of the translation reads it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_HOST_INTEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`), for
+/// `LARP_NO_LIVE_QUADS` under Windows (`super::live_quads_host`) and Intel Xe2 DXIL
+/// workarounds (`WaveSize(32)`, `RayQuery` hit-branch guard, `v_perm_b32` `Ubfe`).
 pub fn set_host_intel(on: bool) {
     HOST_IS_INTEL.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether [`set_host_intel`] said the host GPU is Intel.
-pub(super) fn host_is_intel() -> bool {
+pub fn host_is_intel() -> bool {
+    #[cfg(test)]
+    if let Some(intel) = TEST_HOST_INTEL.get() {
+        return intel;
+    }
     HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 #[cfg(test)]
@@ -2853,6 +2988,7 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<Meetings>)> = None;
         // with `split_lds`, the meetings left out (`lds_left_out`)
         let mut lds_left = LdsLeft::default();
+        let mut intel_cs_lds = IntelCsLdsFences::default();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
@@ -2879,6 +3015,7 @@ impl<'a> Lower<'a> {
                 implicit_derivatives(n)
                     || n.starts_with("ds_swizzle")
                     || n.contains("permute")
+                    || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
@@ -3032,6 +3169,26 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+            // Intel Arc reports `WaveLaneCountMin = 16, WaveLaneCountMax = 32`,
+            // so omitting `WaveSize` lets IGC compile compute shaders in SIMD16
+            // (16-lane waves), whereas `halves` / `gone_slot` / `LOCAL_WAVES`
+            // index per-host-wave LDS or half-waves assuming 32 lanes per wave.
+            if s.wave_size.is_none()
+                && host_uses_wave32()
+                && (group <= 32 || group.is_multiple_of(32))
+                && (halves.is_some()
+                    || gone_slot.is_some()
+                    || (host_is_intel()
+                        && (LOCAL_WAVES.get()
+                            || s.lds_dwords > 0
+                            || (cs.threads[0].is_multiple_of(32)
+                                && insts().any(|i| i.name() == "v_readfirstlane_b32")))))
+            {
+                s.wave_size = Some(32);
+            }
+            if host_is_intel() && !split_lds && s.lds_dwords > 0 {
+                intel_cs_lds = intel_cs_lds_fences(p, x.st);
+            }
         }
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
@@ -3144,6 +3301,7 @@ impl<'a> Lower<'a> {
             split_lds,
             lds_meet,
             lds_left,
+            intel_cs_lds,
             lds_counts: [0; 2],
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
@@ -7680,7 +7838,9 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        if live.is_none() || lds_barrier {
+        let intel_before_read = self.intel_cs_lds.before_read.contains(&(b, i));
+        let intel_after_write = self.intel_cs_lds.after_write.contains(&(b, i));
+        if live.is_none() || lds_barrier || intel_before_read {
             self.close_span();
         }
         if lds_barrier {
@@ -7688,6 +7848,10 @@ impl<'a> Lower<'a> {
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
             let mode = self.s.m.i32(MEETING_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        } else if intel_before_read {
+            let mode = self.s.m.i32(8);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
@@ -7700,7 +7864,16 @@ impl<'a> Lower<'a> {
                 Fields::Smem { .. } => self.spanned(inst, live, |l| l.smem(inst, (b, i))),
                 Fields::Image { .. } => self.spanned(inst, live, |l| l.image(inst, b, i)),
                 Fields::Buffer { .. } => self.spanned(inst, live, |l| l.buffer(inst, b, i)),
-                Fields::Ds { .. } => self.spanned(inst, live, |l| l.ds(inst, b, i)),
+                Fields::Ds { .. } => {
+                    let res = self.spanned(inst, live, |l| l.ds(inst, b, i));
+                    if res.is_ok() && intel_after_write {
+                        self.close_span();
+                        let mode = self.s.m.i32(8);
+                        let void = self.s.t.void;
+                        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                    }
+                    res
+                }
                 _ => self.spanned(inst, live, |l| l.flat(inst, b, i)),
             };
             if let Err(why) = r {
@@ -7752,7 +7925,15 @@ impl<'a> Lower<'a> {
             Fields::Image { .. } => self.image(inst, b, i),
             Fields::Buffer { .. } => self.buffer(inst, b, i),
             Fields::Exp { .. } => self.export(b, i),
-            Fields::Ds { .. } => self.ds(inst, b, i),
+            Fields::Ds { .. } => {
+                let res = self.ds(inst, b, i);
+                if res.is_ok() && intel_after_write {
+                    let mode = self.s.m.i32(8);
+                    let void = self.s.t.void;
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                }
+                res
+            }
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
@@ -10021,7 +10202,7 @@ impl<'a> Lower<'a> {
     /// current block, without the bits that say more of the view
     /// ([`super::shader::VIEW_STRIDE_BITS`]).
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let word = self.slot_word(src)?;
+        let word = self.slot_word(src, false)?;
         Ok(word.map(|word| {
             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)
@@ -10033,7 +10214,7 @@ impl<'a> Lower<'a> {
     /// [`Self::slot_stride`] reads the host's table (`None`: a view the
     /// program does not pick from the heap).
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
-        let Some(word) = self.slot_word(src)? else {
+        let Some(word) = self.slot_word(src, false)? else {
             return Ok(None);
         };
         let c = self.cur;
@@ -10046,32 +10227,15 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
-    /// The host's dword for the buffer view `src` names, if the program
-    /// picks it from the view heap: its stride and kind
-    /// ([`super::shader::SLOT_STRIDES`]), in the current block.
-    fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let Source::Loaded { load, first } = src else {
-            return Ok(None);
-        };
-        let heap = self
-            .scalar
-            .get(load)
-            .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap);
-        if !heap {
-            return Ok(None);
-        }
-        let key = (self.cur, *load, *first);
-        if let Some(&v) = self.strides.get(&key) {
-            return Ok(Some(v));
-        }
+    /// The dword of the host's table of element strides and view flags at
+    /// heap slot `index` ([`super::shader::SLOT_STRIDES`]), in the current block.
+    fn stride_at(&mut self, index: V) -> V {
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
         let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
@@ -10087,8 +10251,58 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        let v = self.as_int(f);
-        self.strides.insert(key, v);
+        self.as_int(f)
+    }
+
+    /// The host's dword for the buffer view `src` names: its stride and kind
+    /// ([`super::shader::SLOT_STRIDES`]), in the current block.
+    ///
+    /// With `tables == false`: only views picked from `ResourceHeap` (for
+    /// structured load/store stride and d16 integer views).
+    /// With `tables == true` (Intel Xe2 `buffer_atomic_*`): also views loaded
+    /// through descriptor tables (`RootType::Table`, phi/select/lane forms; `0`
+    /// when an entry names bytes directly in the heap view).
+    fn slot_word(&mut self, src: &Source, tables: bool) -> Result<Option<V>, Why> {
+        let index = match src {
+            Source::Built { .. } | Source::Constant(_) => return Ok(None),
+            Source::Loaded { load, first } => {
+                let wanted = self
+                    .scalar
+                    .get(load)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| {
+                        p.root == RootType::ResourceHeap || (tables && p.root == RootType::Table)
+                    });
+                if !wanted {
+                    return Ok(None);
+                }
+                let key = (self.cur, *load, *first);
+                if let Some(&v) = self.strides.get(&key) {
+                    return Ok(Some(v));
+                }
+                let index = self.heap_index(*load, *first, false)?;
+                let mut v = self.stride_at(index);
+                if tables && self.through_tables(src, false) {
+                    let (in_heap, _, _) = self.in_heap(index);
+                    let zero = self.s.m.i32(0);
+                    v = self.s.m.select(self.cur, in_heap, zero, v);
+                }
+                self.strides.insert(key, v);
+                return Ok(Some(v));
+            }
+            _ if !tables => return Ok(None),
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
+            Source::Select { scc, args } => self.select_index(*scc, args, false)?,
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
+                self.lane_heap_index(src, false)?
+            }
+        };
+        let mut v = self.stride_at(index);
+        if self.through_tables(src, false) {
+            let (in_heap, _, _) = self.in_heap(index);
+            let zero = self.s.m.i32(0);
+            v = self.s.m.select(self.cur, in_heap, zero, v);
+        }
         Ok(Some(v))
     }
 
@@ -14375,25 +14589,36 @@ impl<'a> Lower<'a> {
                 Some(v) if returns => self.i32_of(v)?,
                 _ => self.s.m.i32(0),
             };
-            // A view the program picks from the heap that the host made
-            // typed: the title's view of a 32-bit integer format (the
-            // host's table of strides marks it, [`Self::integer_view`],
-            // with a stride of 4), as `RWBuffer<uint>` atomics reach it.
-            // The console's atomics ignore the view's format; the host's
-            // raw access through a typed view is not defined (GPU-based
-            // validation: "UAV Dimension Expected: RawBuffer, UAV Dimension
-            // In Descriptor: TypedBuffer"). Through such a view the atomic
-            // is a typed one at the element, the byte over 4; through any
-            // other it stays raw.
-            let typed_view = match (heap_stride, self.integer_view(src)?) {
-                (Some(stride), Some((int, signed))) => {
+            // A view the program picks from the heap (or, on Intel Xe2, binds
+            // through a descriptor table) that the host made typed: the title's
+            // view of a 32-bit integer format (the host's table of strides
+            // marks it with `VIEW_INTEGER` and stride 4), as `RWBuffer<uint>` /
+            // `RWBuffer<int>` atomics reach it (e.g. exposure histogram
+            // `214cae4f6e1ef745` and tiled local lighting buffers).
+            // The console's atomics ignore the view's format; the host's raw
+            // access through a typed view is UB in D3D12 and silently drops
+            // byte offsets >= NumElements on Intel Xe2. Through such a view the
+            // atomic is a typed one at the element (`off >> 2`, with
+            // host-guaranteed `SLOT_SHIFTS == 0`); through any other it stays raw.
+            let typed_view = match self.slot_word(src, host_is_intel())? {
+                Some(word) => {
+                    let c = self.cur;
+                    let zero = self.s.m.i32(0);
                     let four = self.s.m.i32(4);
+                    let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+                    let stride = self.s.m.bin(c, Bin::And, word, bits);
                     let by_four = self.s.m.cmp(c, pred::EQ, stride, four);
+                    let int_bit = self.s.m.i32(super::shader::VIEW_INTEGER);
+                    let int_masked = self.s.m.bin(c, Bin::And, word, int_bit);
+                    let int = self.s.m.cmp(c, pred::NE, int_masked, zero);
+                    let signed_bit = self.s.m.i32(super::shader::VIEW_SIGNED);
+                    let signed_masked = self.s.m.bin(c, Bin::And, word, signed_bit);
+                    let signed = self.s.m.cmp(c, pred::NE, signed_masked, zero);
                     let typed = self.s.m.bin(c, Bin::And, int, by_four);
                     let two = self.s.m.i32(2);
                     Some((typed, signed, self.s.m.bin(c, Bin::LShr, off, two)))
                 }
-                _ => None,
+                None => None,
             };
             let at = self.begin_guarded(guard);
             let r = match typed_view {
@@ -16647,6 +16872,71 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn intel_cs_lds_fences_only_unfenced_compute_exchanges() {
+        // Two consecutive ds_write_b32 followed by two consecutive ds_read_b32:
+        // without s_barrier -> coalesced to 2 TGSM fences on Intel (0 on non-Intel);
+        // with s_barrier (`0xBF8A_0000`) between writes and reads -> 1 barrier only (the s_barrier).
+        let run = |intel: bool, with_s_barrier: bool| -> (usize, Option<u32>) {
+            let mut words = vec![
+                vop1(0x001, 0, 128),
+                vop1(0x001, 1, 129),
+                0xD834_0000,
+                0x0000_0100,
+                0xD834_0004,
+                0x0000_0100,
+            ];
+            if with_s_barrier {
+                words.push(0xBF8A_0000);
+            }
+            words.extend_from_slice(&[
+                0xD8D8_0000,
+                0x0200_0000,
+                0xD8D8_0004,
+                0x0300_0000,
+                S_ENDPGM,
+            ]);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 4,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(crate::native::ComputeIo {
+                    rsrc2: 1 << 15,
+                    threads: [4, 8, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let prev = super::TEST_HOST_INTEL.replace(Some(intel));
+            let ((wave, _), ops) = super::super::shader::recording(|| {
+                let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+                let st = structure::structure(&p).expect("structure");
+                let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                    .expect("resource::track");
+                let stage_io = io::raise(&p, &native).expect("io::raise");
+                let lowered = super::lower(&super::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &stage_io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .expect("lower");
+                (lowered.wave_size, lowered.dxil)
+            });
+            super::TEST_HOST_INTEL.set(prev);
+            (ops.iter().filter(|o| o.as_str() == "barrier").count(), wave)
+        };
+        assert_eq!(run(false, false), (0, Some(32)));
+        assert_eq!(run(true, false), (2, Some(32)));
+        assert_eq!(run(true, true), (1, Some(32)));
     }
 }
 

@@ -166,6 +166,10 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Sidecar `[branch]`-guarded `Committed*` build for native Windows Intel
+    /// drivers where unguarded hit-only `RayQuery::Committed*()` getters hang
+    /// the GPU (`0x887A0006`) on ray misses.
+    intel_rt: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -217,7 +221,14 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in [
+        "",
+        "heap-2097152",
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "intel-rt",
+        "intel-rt/heap-2097152",
+    ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -562,6 +573,18 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        if let Some(mut intel_rt) =
+            load_variant(&dir.join("intel-rt").join(&fname), file, "intel-rt", refused)
+        {
+            intel_rt.wide = load_variant(
+                &dir.join("intel-rt").join("heap-2097152").join(&fname),
+                file,
+                "intel-rt wide",
+                refused,
+            )
+            .map(Box::new);
+            file.intel_rt = Some(Box::new(intel_rt));
+        }
     }
 }
 
@@ -775,6 +798,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        intel_rt: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1039,6 +1063,10 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                 o3_variant?
             }
         }
+    } else if crate::host::is_intel()
+        && let Some(intel_variant) = base.intel_rt.as_deref().and_then(pick_heap_variant)
+    {
+        intel_variant
     } else {
         o3_variant?
     };

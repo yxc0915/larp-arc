@@ -21,6 +21,7 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -81,6 +82,10 @@ impl Lease {
             lock(&self.pooled).recording = false;
         }
     }
+
+    pub(crate) fn is_recording(&self) -> bool {
+        self.recording.load(Relaxed)
+    }
 }
 
 impl Drop for Lease {
@@ -102,11 +107,23 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static FREE: Mutex<[VecDeque<Arc<Pooled>>; 2]> =
+    Mutex::new([VecDeque::new(), VecDeque::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
-fn free(pooled: Arc<Pooled>) {
+/// On Intel Arc under Windows (#2246): landed allocators wait in a bounded FIFO
+/// quarantine for [`INTEL_RETIRED_FRAMES`] presents before `Reset()`, preventing
+/// immediate reuse of `Heap32[0]` `GSH` Dynamic State chunks while neighboring
+/// submissions in the ring buffer finish prefetching.
+const INTEL_RETIRED_FRAMES: u64 = 4;
+const INTEL_RETIRED_CAP: usize = 256;
+static INTEL_RETIRED: Mutex<[VecDeque<(u64, Arc<Pooled>)>; 2]> =
+    Mutex::new([VecDeque::new(), VecDeque::new()]);
+
+fn should_mature_intel_retired(retired_at: u64, now: u64, queued: usize) -> bool {
+    now.saturating_sub(retired_at) >= INTEL_RETIRED_FRAMES || queued > INTEL_RETIRED_CAP
+}
+
+fn reset_and_store(pooled: Arc<Pooled>) {
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
@@ -114,7 +131,29 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push_back(pooled);
+}
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+/// (Nothing else can reach it: no thread takes it, no list is on it.)
+fn free(pooled: Arc<Pooled>) {
+    if crate::host::is_intel() {
+        let kind = pooled.kind;
+        let now = crate::queue::presented();
+        let mut overflow = None;
+        {
+            let mut retired = INTEL_RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            retired[kind].push_back((now, pooled));
+            if retired[kind].len() > INTEL_RETIRED_CAP {
+                overflow = retired[kind].pop_front().map(|(_, p)| p);
+            }
+        }
+        if let Some(old) = overflow {
+            reset_and_store(old);
+        }
+        return;
+    }
+    reset_and_store(pooled);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -147,6 +186,15 @@ mod tests {
         assert!(allocators.is_empty());
         assert_eq!(allocators.as_ptr(), allocation);
         assert_eq!(allocators.capacity(), capacity);
+    }
+
+    #[test]
+    fn intel_retired_matures_after_frame_cooldown_or_cap() {
+        use super::{INTEL_RETIRED_CAP, INTEL_RETIRED_FRAMES, should_mature_intel_retired};
+        assert!(!should_mature_intel_retired(10, 10, 1));
+        assert!(!should_mature_intel_retired(10, 10 + INTEL_RETIRED_FRAMES - 1, INTEL_RETIRED_CAP));
+        assert!(should_mature_intel_retired(10, 10 + INTEL_RETIRED_FRAMES, 1));
+        assert!(should_mature_intel_retired(10, 10, INTEL_RETIRED_CAP + 1));
     }
 }
 
@@ -185,30 +233,40 @@ fn open_with<T>(
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
-    let pooled = TAKEN
-        .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
-            let mut taken = taken.borrow_mut();
-            if taken.frame != frame {
-                taken.let_go();
-                taken.frame = frame;
-            }
-            let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
-            match found {
-                Some(p) => Ok(p),
-                None => {
-                    let p = take(kind, true)?;
-                    claim(&p, frame);
-                    taken.by_kind[kind].push(p.clone());
-                    Ok(p)
+    // On Intel Arc (#2246), never share an `ID3D12CommandAllocator` across multiple
+    // lists in a frame: recording a later list onto an allocator while an earlier
+    // list recorded on it is already in flight mutates `Heap32[0]` `GSH` Dynamic
+    // State chunks under the running GPU (`0x8000...f000`).
+    let pooled = if crate::host::is_intel() {
+        let p = take(kind, false)?;
+        claim(&p, frame);
+        p
+    } else {
+        TAKEN
+            .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
+                let mut taken = taken.borrow_mut();
+                if taken.frame != frame {
+                    taken.let_go();
+                    taken.frame = frame;
                 }
-            }
-        })
-        .unwrap_or_else(|_| {
-            // The thread is ending: one allocator for this list alone.
-            let p = take(kind, false)?;
-            claim(&p, frame);
-            Ok(p)
-        })?;
+                let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
+                match found {
+                    Some(p) => Ok(p),
+                    None => {
+                        let p = take(kind, true)?;
+                        claim(&p, frame);
+                        taken.by_kind[kind].push(p.clone());
+                        Ok(p)
+                    }
+                }
+            })
+            .unwrap_or_else(|_| {
+                // The thread is ending: one allocator for this list alone.
+                let p = take(kind, false)?;
+                claim(&p, frame);
+                Ok(p)
+            })?
+    };
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
     let made = with(&lease.pooled.allocator)?;
@@ -233,7 +291,33 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let intel = crate::host::is_intel();
+    if intel {
+        let now = crate::queue::presented();
+        let mut matured = Vec::new();
+        {
+            let mut retired = INTEL_RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            while retired[kind]
+                .front()
+                .is_some_and(|(at, _)| should_mature_intel_retired(*at, now, retired[kind].len()))
+            {
+                if let Some((_, p)) = retired[kind].pop_front() {
+                    matured.push(p);
+                }
+            }
+        }
+        for p in matured {
+            reset_and_store(p);
+        }
+    }
+    let kept = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        if intel {
+            free[kind].pop_front()
+        } else {
+            free[kind].pop_back()
+        }
+    };
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -258,6 +342,26 @@ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::co
     // SAFETY: a closed list of ours, onto an allocator of its type no other
     // list is recording on.
     open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+}
+
+#[allow(dead_code)]
+struct KeptList(ID3D12GraphicsCommandList);
+// SAFETY: D3D12 command lists are free-threaded once closed / synchronized,
+// and each entry in `PARKED_LISTS` is owned exclusively under its mutex.
+unsafe impl Send for KeptList {}
+
+/// Retired command lists retained on Intel Arc GPUs (#1237 / #2246): normal
+/// executed `HostList`s recycle through `crate::list::IDLE`, while dropped
+/// overflow or abandoned lists are parked here after their allocator leases
+/// have closed and reset so final COM `1 -> 0` `Release()` never unmaps an
+/// active `Heap32[0]` `GSH` Dynamic State slab and no concurrent thread can
+/// call `Reset` while `HostList` fields finish dropping.
+static PARKED_LISTS: Mutex<Vec<KeptList>> = Mutex::new(Vec::new());
+
+/// Parks a closed direct command list instead of releasing its final COM
+/// reference on Intel Arc GPUs.
+pub(crate) fn park_direct_list(list: ID3D12GraphicsCommandList) {
+    PARKED_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push(KeptList(list));
 }
 
 /// A new list of `kind`, open for recording on one of this thread's
@@ -308,7 +412,7 @@ pub(crate) fn skipped_untouched() {
 /// made).
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(VecDeque::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists skipped as untouched (no work or barriers) {:.1}",

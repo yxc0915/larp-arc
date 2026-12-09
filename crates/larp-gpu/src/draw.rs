@@ -3493,10 +3493,20 @@ impl State {
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
+        if compute && crate::host::is_intel() && list.take_mesh_active() {
+            if let Some(rest) = crate::host::mesh_rest_pso() {
+                // SAFETY: an open list and our static resting VS PSO.
+                unsafe { l.SetPipelineState(rest) };
+                self.host_pipeline = 0;
+            }
+        }
         if self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            if !compute && crate::host::is_intel() {
+                list.set_mesh_active(p.mesh);
+            }
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
@@ -7141,6 +7151,11 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        if kind == DISPATCH {
+            for stage in &p.stages {
+                crate::barriers::exposure_wait(list, &stage.shader.hash);
+            }
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
