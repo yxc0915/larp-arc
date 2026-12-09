@@ -1770,7 +1770,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         None if null => {
             super::host::null_for(&view, at);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
-            super::host::write_stride(heap.strides.as_deref(), heap.base + slot, 0);
+            super::host::write_stride(
+                heap.strides.as_deref(),
+                heap.base + slot,
+                super::host::null_stride_word(&view),
+            );
             None
         }
         None => {

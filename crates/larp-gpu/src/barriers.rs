@@ -1030,7 +1030,13 @@ fn exposure_waits(asked: Option<bool>, intel: bool, hash: &str) -> bool {
 /// The title's compute program that meters the exposure from the histograms' sums.
 pub(crate) const EXPOSURE_METERS: &str = "e622b718b6d9b057";
 
-/// The wait ahead of a dispatch of [`EXPOSURE_SUMS`] or [`EXPOSURE_METERS`] on an Intel card
+/// Additional auto-exposure histogram and average-luminance compute programs whose title
+/// barriers name shader-resource access before on Intel cards under Windows.
+pub(crate) const EXPOSURE_HISTOGRAM: &str = "bf7d40e70aecfd3f";
+pub(crate) const EXPOSURE_METER: &str = "647d1f745d5a8a3a";
+
+/// The wait ahead of a dispatch of [`EXPOSURE_SUMS`], [`EXPOSURE_METERS`],
+/// [`EXPOSURE_HISTOGRAM`] or [`EXPOSURE_METER`] on an Intel card
 /// under Windows: everything recorded before is done, and what it stored is seen, before
 /// compute work starts. The title's own barrier there names shader-resource access before
 /// it, which does not wait for the stores through unordered access just made. From
@@ -1039,13 +1045,20 @@ pub(crate) const EXPOSURE_FLUSH: Global =
     Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] };
 
 /// Whether a dispatch of the compute program `hash` gets [`EXPOSURE_FLUSH`] ahead of it:
-/// the two exposure programs, on an Intel card under Windows (`intel_windows`:
+/// the exposure histogram/meter programs, on an Intel card under Windows (`intel_windows`:
 /// `crate::host::is_intel`) unless `LARP_EXPOSURE_WAIT` (`asked`) says otherwise. The B580
 /// that ran over 40 minutes without losing its device (#2246) had this wait and
 /// [`EXPOSURE_WAIT`] both; under Wine (ANV) [`EXPOSURE_WAIT`] alone is what was measured.
 fn exposure_flushes(asked: Option<bool>, intel_windows: bool, hash: &str) -> bool {
     asked.unwrap_or(intel_windows)
-        && (hash.eq_ignore_ascii_case(EXPOSURE_SUMS) || hash.eq_ignore_ascii_case(EXPOSURE_METERS))
+        && [
+            EXPOSURE_SUMS,
+            EXPOSURE_METERS,
+            EXPOSURE_HISTOGRAM,
+            EXPOSURE_METER,
+        ]
+        .iter()
+        .any(|h| hash.eq_ignore_ascii_case(h))
 }
 
 /// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_FLUSH`] where
@@ -1791,7 +1804,13 @@ mod tests {
         assert_eq!(EXPOSURE_FLUSH.access, [ACCESS_COMMON, ACCESS_COMMON]);
         assert!(EXPOSURE_FLUSH.global_takes());
         assert!(EXPOSURE_FLUSH.known());
-        for hash in [EXPOSURE_SUMS, EXPOSURE_METERS, "E622B718B6D9B057"] {
+        for hash in [
+            EXPOSURE_SUMS,
+            EXPOSURE_METERS,
+            EXPOSURE_HISTOGRAM,
+            EXPOSURE_METER,
+            "E622B718B6D9B057",
+        ] {
             assert!(exposure_flushes(None, true, hash), "{hash}");
             assert!(!exposure_flushes(None, false, hash), "{hash}: no other host");
             assert!(exposure_flushes(Some(true), false, hash), "{hash}: asked for");

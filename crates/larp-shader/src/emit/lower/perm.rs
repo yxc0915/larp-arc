@@ -60,6 +60,40 @@ impl Lower<'_> {
                 Byte::Ones => ones |= at,
             }
         }
+        if super::perm_ubfe() && moves.len() >= 2 && signs.is_empty() {
+            // Intel IGC (`igc-default64.dll`, 32.0.101.x on Xe2) miscompiles
+            // `llvm.bswap.i32` idioms matched by LLVM `InstCombine` from
+            // multi-byte shift/mask OR trees (`0x04050607`, `0x00010203`,
+            // `0x05040706`), duplicating the low byte into the high result
+            // byte. Extract each byte via DXIL `Ubfe` (opcode 52) so
+            // `InstCombine` `collectBitParts` does not fold the OR tree back
+            // into `bswap`.
+            let i32t = self.s.t.i32;
+            let k8 = self.s.m.i32(8);
+            let mut parts = Vec::with_capacity(5);
+            for i in 0..4u32 {
+                if let Byte::Data(src, j) = byte(sel >> (8 * i) & 0xFF) {
+                    let x = if src { a } else { b };
+                    let off = self.s.m.i32(8 * j);
+                    let mut bfe =
+                        self.s
+                            .op(c, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k8, off, x]);
+                    if i > 0 {
+                        let sh = self.s.m.i32(8 * i);
+                        bfe = self.s.m.bin(c, Bin::Shl, bfe, sh);
+                    }
+                    parts.push(bfe);
+                }
+            }
+            if ones != 0 || parts.is_empty() {
+                parts.push(self.s.m.i32(ones));
+            }
+            let mut r = parts[0];
+            for &p in &parts[1..] {
+                r = self.s.m.bin(c, Bin::Or, r, p);
+            }
+            return r;
+        }
         let mut parts = Vec::new();
         for (src, shift, mask) in moves {
             let x = if src { a } else { b };
@@ -705,6 +739,10 @@ mod tests {
                 out
             }
 
+            // Detect Intel hardware adapter before lowering so Intel IGC DXIL
+            // workarounds are active when `build_cs` runs on an Intel GPU.
+            let _ = Host::new();
+
             let dyn_shader = build_cs(&vop3(0x344, 0, vgpr(1), vgpr(2), vgpr(3)));
             assert_eq!(
                 sfi0_flags(&dyn_shader.dxil) & 0x8000,
@@ -757,6 +795,26 @@ mod tests {
                     assert_eq!(got[0], perm_model(a, b, sel), "{backend} sgpr {sel:#010x}");
                 });
             }
+
+            // Verify non-Intel vs Intel lowering of constant bswap selector `0x0405_0607`:
+            // Intel (`INTEL_PERM_UBFE`) emits 4 `tertiary.i32` (`Ubfe`) calls; non-Intel emits 0.
+            let mut bswap_words = vop3(0x344, 0, vgpr(1), vgpr(2), 0xFF).to_vec();
+            bswap_words.push(0x0405_0607);
+            let was = crate::emit::lower::TEST_INTEL_FORMS.replace(Some(0));
+            let (_, non_intel_ops) = crate::emit::shader::recording(|| build_cs(&bswap_words));
+            crate::emit::lower::TEST_INTEL_FORMS.set(Some(crate::emit::lower::INTEL_PERM_UBFE));
+            let (_, intel_ops) = crate::emit::shader::recording(|| build_cs(&bswap_words));
+            crate::emit::lower::TEST_INTEL_FORMS.set(was);
+            assert_eq!(
+                non_intel_ops.iter().filter(|o| o.as_str() == "tertiary.i32").count(),
+                0,
+                "non-Intel constant v_perm_b32 should keep shift/mask lowering: {non_intel_ops:?}"
+            );
+            assert_eq!(
+                intel_ops.iter().filter(|o| o.as_str() == "tertiary.i32").count(),
+                4,
+                "Intel constant v_perm_b32 should emit 4 Ubfe calls: {intel_ops:?}"
+            );
         }
 
         #[test]

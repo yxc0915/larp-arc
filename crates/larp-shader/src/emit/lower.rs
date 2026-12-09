@@ -2332,6 +2332,8 @@ pub const INTEL_COMMITTED_GUARD: u8 = 1;
 pub const INTEL_TABLE_ATOMICS: u8 = 2;
 /// See [`lds_wave_fence_on`].
 pub const INTEL_LDS_WAVE_FENCE: u8 = 4;
+/// See [`perm_ubfe`].
+pub const INTEL_PERM_UBFE: u8 = 8;
 
 /// What is asked of an Intel form by its variable: `1` on whatever the host, `0` off, unset
 /// by the host (an Intel card, not under Wine).
@@ -2382,22 +2384,40 @@ pub fn intel_forms() -> u8 {
     if let Some(forms) = TEST_INTEL_FORMS.get() {
         return forms;
     }
-    static ASKED: std::sync::OnceLock<[Option<bool>; 3]> = std::sync::OnceLock::new();
+    static ASKED: std::sync::OnceLock<[Option<bool>; 4]> = std::sync::OnceLock::new();
     let asked = ASKED.get_or_init(|| {
         [
             intel_form_asked("LARP_COMMITTED_GUARD"),
             intel_form_asked("LARP_TABLE_ATOMICS"),
             intel_form_asked("LARP_LDS_WAVE_FENCE"),
+            intel_form_asked("LARP_PERM_UBFE"),
         ]
     });
     let (intel, wine) = (host_is_intel(), super::on_wine());
     let mut forms = 0;
-    for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE].into_iter().zip(asked) {
+    for (bit, asked) in [
+        INTEL_COMMITTED_GUARD,
+        INTEL_TABLE_ATOMICS,
+        INTEL_LDS_WAVE_FENCE,
+        INTEL_PERM_UBFE,
+    ]
+    .into_iter()
+    .zip(asked)
+    {
         if intel_form_for(*asked, intel, wine) {
             forms |= bit;
         }
     }
     forms
+}
+
+/// `LARP_PERM_UBFE` ([`INTEL_PERM_UBFE`]): multi-byte constant `v_perm_b32` selectors
+/// without sign-extension bytes extract each byte via DXIL `Ubfe` (opcode 52) rather than a
+/// shift/mask OR tree, preventing Intel IGC (`igc-default64.dll`, 32.0.101.x on Xe2) from
+/// folding byte-reversal trees (`0x04050607`, `0x00010203`, `0x05040706`) into its broken
+/// `llvm.bswap.i32` lowering.
+pub(super) fn perm_ubfe() -> bool {
+    intel_forms() & INTEL_PERM_UBFE != 0
 }
 
 /// `LARP_COMMITTED_GUARD` ([`INTEL_COMMITTED_GUARD`]): an inline ray query's `Committed*`

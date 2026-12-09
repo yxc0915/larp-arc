@@ -7081,6 +7081,11 @@ impl State {
             why("prepare failed");
             return false;
         }
+        if kind == DISPATCH {
+            for stage in &p.stages {
+                crate::barriers::exposure_wait(list, &stage.shader.hash);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)

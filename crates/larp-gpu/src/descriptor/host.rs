@@ -227,6 +227,21 @@ pub(super) fn view_stride_word(view: &View) -> u32 {
     view_stride(view).unwrap_or(0) | view_kind(view)
 }
 
+/// The `SLOT_STRIDES` dword for a slot filled by [`null_for`]: `VIEW_INTEGER | 4`
+/// when [`null_uav_buffer_desc`] creates a typed `DXGI_FORMAT_R32_UINT` null
+/// buffer UAV, `0` otherwise.
+pub(super) fn null_stride_word(view: &View) -> u32 {
+    let is_uav = matches!(view, View::Unordered(..) | View::Placed(true, ..));
+    if is_uav
+        && !null_uav_buffer_raw(view)
+        && null_uav_format(unordered_format(view)) == DXGI_FORMAT_R32_UINT
+    {
+        larp_shader::emit::VIEW_INTEGER | 4
+    } else {
+        0
+    }
+}
+
 /// With [`table_atomics`]: `SLOT_SHIFTS == 0` for any 4-byte typed integer buffer view
 /// (`VIEW_INTEGER | 4`), whose element index for `buffer_atomic_*` is `off >> 2`
 /// relative to the start of the typed view. Elsewhere `shift` as it is.
@@ -1295,13 +1310,16 @@ impl HostHeap {
                 null_for(&view, self.cpu(index));
                 self.null_kind[index as usize]
                     .store(null_kind_for(&view), std::sync::atomic::Ordering::Relaxed);
+                self.set_stride(index, null_stride_word(&view));
             }
             None => {
                 null_view(self.cpu(index));
                 self.null_kind[index as usize]
                     .store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
+                self.set_stride(index, 0);
             }
         }
+        self.set_shift(index, 0);
         self.keep(index, None);
     }
 
@@ -1487,7 +1505,7 @@ impl HostHeap {
         if kept.is_none() {
             null_for(view, self.cpu(index));
         }
-        let stride_word = if kept.is_some() { view_stride_word(view) } else { 0 };
+        let stride_word = if kept.is_some() { view_stride_word(view) } else { null_stride_word(view) };
         let shift = shift_for_stride(kept.as_ref().map_or(0, |k| k.1), stride_word);
         self.set_shift(index, shift);
         self.set_stride(index, stride_word);
@@ -1506,7 +1524,7 @@ impl HostHeap {
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
         null_for(view, self.cpu(index));
         self.set_shift(index, 0);
-        self.set_stride(index, 0);
+        self.set_stride(index, null_stride_word(view));
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
@@ -2012,8 +2030,18 @@ impl HostHeap {
                     super::MAKINGS[super::PLACED_AT_WRITE_NULL].fetch_add(1, Relaxed);
                 }
             }
-            let shift = shift_for_stride(kept.as_ref().map_or(0, |k| k.1), view_stride_word(&view));
+            let stride_word = if kept.is_some() {
+                view_stride_word(&view)
+            } else if !self.sampler {
+                null_stride_word(&view)
+            } else {
+                0
+            };
+            let shift = shift_for_stride(kept.as_ref().map_or(0, |k| k.1), stride_word);
             self.set_shift(index, shift);
+            if kept.is_none() && !self.sampler {
+                self.set_stride(index, stride_word);
+            }
             let kept = kept.map(|k| k.0);
             // A title slot keeps why it reads nothing for the draws that
             // read it later; a texture not copied yet is copied by then.
@@ -5533,5 +5561,37 @@ mod tests {
             assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
             assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
         }
+    }
+
+    #[test]
+    fn null_stride_word_marks_typed_r32_uint_null_uav_buffers() {
+        use larp_shader::emit::VIEW_INTEGER;
+        let mut typed_uint = [0u32; 10];
+        typed_uint[0] = 42; // R32_UINT
+        typed_uint[1] = 1; // BUFFER
+        typed_uint[4] = 16; // NumElements
+        assert_eq!(null_stride_word(&View::Unordered(0, 0, Some(typed_uint))), VIEW_INTEGER | 4);
+        assert_eq!(null_stride_word(&View::Shader(0, Some(typed_uint))), 0);
+
+        let mut typed_sint = typed_uint;
+        typed_sint[0] = 43; // R32_SINT -> null_uav_format maps to unsigned R32_UINT
+        assert_eq!(null_stride_word(&View::Unordered(0, 0, Some(typed_sint))), VIEW_INTEGER | 4);
+
+        let mut typed_float = typed_uint;
+        typed_float[0] = 41; // R32_FLOAT -> null_uav_format maps to R32_FLOAT
+        assert_eq!(null_stride_word(&View::Unordered(0, 0, Some(typed_float))), 0);
+
+        let mut structured = [0u32; 10];
+        structured[1] = 1;
+        structured[4] = 16;
+        structured[5] = 16; // StructureByteStride
+        assert_eq!(null_stride_word(&View::Unordered(0, 0, Some(structured))), 0);
+
+        let mut raw = [0u32; 10];
+        raw[0] = 39; // R32_TYPELESS
+        raw[1] = 1;
+        raw[4] = 16;
+        raw[8] = 1; // D3D12_BUFFER_UAV_FLAG_RAW
+        assert_eq!(null_stride_word(&View::Unordered(0, 0, Some(raw))), 0);
     }
 }
