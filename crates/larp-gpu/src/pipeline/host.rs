@@ -137,15 +137,35 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// integer format is not supported"), and its draws are lost. With one
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
+///
+/// On an Intel card under Windows ([`crate::host::is_intel`]) a target that
+/// is no integer one and has write mask 0 also gets a blend that writes what
+/// is there ([`host_blend_for`]).
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+    host_blend_for(blend, targets, crate::host::is_intel())
+}
+
+/// [`host_blend`] for a host that is (`intel`) or is not an Intel card under
+/// Windows. Not Intel, the description is what it was before the flag: the
+/// title's, or that with blending off on integer targets.
+///
+/// Intel's Windows compiler (`igc-default64.dll`, driver 32.0.101.9175 on an
+/// Arc B580; #2246, #3990) reads a null pointer (`+0x79341f`, `+0xb354f5`; or
+/// ends with `0xc0000409`) compiling a pixel shader with a discard into a
+/// pipeline where a target that is no integer one has
+/// `RenderTargetWriteMask == 0`: it drops the masked `SV_Target` output while
+/// compiling and then reads it. Such a target gets all channels written with
+/// `0 * source + 1 * destination` instead, which keeps the output and leaves
+/// the target's pixels as they are (found and written by Zum0DePapaya, #3990).
+fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, intel: bool) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
-    let blends = |i: usize| {
-        blend.RenderTarget[if per_target { i } else { 0 }]
-            .BlendEnable
-            .as_bool()
-    };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+    // (By value: the title's description of target `i`.)
+    let of = |i: usize| blend.RenderTarget[if per_target { i } else { 0 }];
+    let integer_blend = (0..count).any(|i| integer_format(targets.RTFormats[i]) && of(i).BlendEnable.as_bool());
+    let masked =
+        intel && (0..count).any(|i| !integer_format(targets.RTFormats[i]) && of(i).RenderTargetWriteMask == 0);
+    if !integer_blend && !masked {
         return *blend;
     }
     let mut host = *blend;
@@ -153,9 +173,29 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
         host.IndependentBlendEnable = true.into();
         host.RenderTarget = [blend.RenderTarget[0]; 8];
     }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+    if integer_blend {
+        for i in 0..count {
+            if integer_format(targets.RTFormats[i]) {
+                host.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
+    }
+    if masked {
+        for i in 0..count {
+            if !integer_format(targets.RTFormats[i]) && host.RenderTarget[i].RenderTargetWriteMask == 0 {
+                host.RenderTarget[i] = D3D12_RENDER_TARGET_BLEND_DESC {
+                    BlendEnable: true.into(),
+                    LogicOpEnable: false.into(),
+                    SrcBlend: D3D12_BLEND_ZERO,
+                    DestBlend: D3D12_BLEND_ONE,
+                    BlendOp: D3D12_BLEND_OP_ADD,
+                    SrcBlendAlpha: D3D12_BLEND_ZERO,
+                    DestBlendAlpha: D3D12_BLEND_ONE,
+                    BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                    LogicOp: D3D12_LOGIC_OP_NOOP,
+                    RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                };
+            }
         }
     }
     host
@@ -1608,5 +1648,164 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+}
+
+#[cfg(test)]
+mod host_blend_tests {
+    use super::*;
+
+    const ALL: u8 = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+
+    /// A target's blend as plain values, to compare two descriptions.
+    fn target(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> (bool, bool, [i32; 7], u8) {
+        (
+            t.BlendEnable.as_bool(),
+            t.LogicOpEnable.as_bool(),
+            [
+                t.SrcBlend.0,
+                t.DestBlend.0,
+                t.BlendOp.0,
+                t.SrcBlendAlpha.0,
+                t.DestBlendAlpha.0,
+                t.BlendOpAlpha.0,
+                t.LogicOp.0,
+            ],
+            t.RenderTargetWriteMask,
+        )
+    }
+
+    fn same(a: &D3D12_BLEND_DESC, b: &D3D12_BLEND_DESC) -> bool {
+        a.AlphaToCoverageEnable.as_bool() == b.AlphaToCoverageEnable.as_bool()
+            && a.IndependentBlendEnable.as_bool() == b.IndependentBlendEnable.as_bool()
+            && (0..8).all(|i| target(&a.RenderTarget[i]) == target(&b.RenderTarget[i]))
+    }
+
+    fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
+        let mut t = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: formats.len() as u32, ..Default::default() };
+        t.RTFormats[..formats.len()].copy_from_slice(formats);
+        t
+    }
+
+    /// The blend [`host_blend_for`] gives a masked target on Intel: on, `0 * source + 1 *
+    /// destination` for colour and alpha, every channel written.
+    fn is_noop(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> bool {
+        t.BlendEnable.as_bool()
+            && !t.LogicOpEnable.as_bool()
+            && t.SrcBlend == D3D12_BLEND_ZERO
+            && t.DestBlend == D3D12_BLEND_ONE
+            && t.BlendOp == D3D12_BLEND_OP_ADD
+            && t.SrcBlendAlpha == D3D12_BLEND_ZERO
+            && t.DestBlendAlpha == D3D12_BLEND_ONE
+            && t.BlendOpAlpha == D3D12_BLEND_OP_ADD
+            && t.RenderTargetWriteMask == ALL
+    }
+
+    /// #3990's case: one description per target, the first masked.
+    #[test]
+    fn intel_zero_write_mask_uses_noop_blend() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.IndependentBlendEnable = true.into();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        blend.RenderTarget[1].RenderTargetWriteMask = ALL;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM]);
+
+        let intel = host_blend_for(&blend, &t, true);
+        assert!(is_noop(&intel.RenderTarget[0]));
+        // The target that is written keeps its own blend.
+        assert_eq!(target(&intel.RenderTarget[1]), target(&blend.RenderTarget[1]));
+        assert!(intel.IndependentBlendEnable.as_bool());
+
+        let other = host_blend_for(&blend, &t, false);
+        assert!(same(&other, &blend));
+    }
+
+    /// One description for every target, masked: each target gets its own copy, and only
+    /// those that are no integer targets (and are targets of the pipeline) get the blend.
+    #[test]
+    fn intel_shared_description_is_split_per_target() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R11G11B10_FLOAT]);
+
+        let intel = host_blend_for(&blend, &t, true);
+        assert!(intel.IndependentBlendEnable.as_bool());
+        assert!(is_noop(&intel.RenderTarget[0]));
+        assert!(is_noop(&intel.RenderTarget[2]));
+        // The integer target stays masked, with no blend (D3D12 allows none there).
+        assert_eq!(intel.RenderTarget[1].RenderTargetWriteMask, 0);
+        assert!(!intel.RenderTarget[1].BlendEnable.as_bool());
+        // Past the pipeline's targets: the title's description, as copied.
+        for i in 3..8 {
+            assert_eq!(target(&intel.RenderTarget[i]), target(&blend.RenderTarget[0]), "target {i}");
+        }
+
+        assert!(same(&host_blend_for(&blend, &t, false), &blend));
+    }
+
+    /// Without a masked target that is no integer one, an Intel host's description is the
+    /// one every host gets.
+    #[test]
+    fn intel_without_a_masked_target_is_as_any_host() {
+        // Every target written.
+        let mut written = D3D12_BLEND_DESC::default();
+        written.RenderTarget[0].RenderTargetWriteMask = ALL;
+        written.RenderTarget[0].BlendEnable = true.into();
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]);
+        assert!(same(&host_blend_for(&written, &t, true), &written));
+        assert!(same(&host_blend_for(&written, &t, false), &written));
+
+        // A masked integer target only.
+        let mut masked = D3D12_BLEND_DESC::default();
+        masked.IndependentBlendEnable = true.into();
+        masked.RenderTarget[0].RenderTargetWriteMask = ALL;
+        masked.RenderTarget[1].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UINT]);
+        assert!(same(&host_blend_for(&masked, &t, true), &masked));
+
+        // A masked description beyond the pipeline's targets.
+        let mut beyond = D3D12_BLEND_DESC::default();
+        beyond.IndependentBlendEnable = true.into();
+        beyond.RenderTarget[0].RenderTargetWriteMask = ALL;
+        beyond.RenderTarget[1].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]);
+        assert!(same(&host_blend_for(&beyond, &t, true), &beyond));
+
+        // No targets at all (a depth-only pipeline).
+        let none = D3D12_BLEND_DESC::default();
+        assert!(same(&host_blend_for(&none, &targets(&[]), true), &none));
+    }
+
+    /// What every host got before the Intel flag: blending off on integer targets, and
+    /// nothing else changed, whatever the write masks; with the flag both rules apply.
+    #[test]
+    fn integer_targets_lose_blending_on_every_host() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].BlendEnable = true.into();
+        blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        blend.RenderTarget[0].RenderTargetWriteMask = ALL;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UINT]);
+
+        for intel in [false, true] {
+            let host = host_blend_for(&blend, &t, intel);
+            assert!(host.IndependentBlendEnable.as_bool(), "intel={intel}");
+            assert_eq!(target(&host.RenderTarget[0]), target(&blend.RenderTarget[0]), "intel={intel}");
+            assert!(!host.RenderTarget[1].BlendEnable.as_bool(), "intel={intel}");
+            assert_eq!(host.RenderTarget[1].RenderTargetWriteMask, ALL, "intel={intel}");
+        }
+
+        // Both at once on Intel: a masked colour target beside a blended integer one.
+        let mut both = D3D12_BLEND_DESC::default();
+        both.IndependentBlendEnable = true.into();
+        both.RenderTarget[0].RenderTargetWriteMask = 0;
+        both.RenderTarget[1].BlendEnable = true.into();
+        both.RenderTarget[1].RenderTargetWriteMask = ALL;
+        let host = host_blend_for(&both, &t, true);
+        assert!(is_noop(&host.RenderTarget[0]));
+        assert!(!host.RenderTarget[1].BlendEnable.as_bool());
+        let host = host_blend_for(&both, &t, false);
+        assert_eq!(target(&host.RenderTarget[0]), target(&both.RenderTarget[0]));
+        assert!(!host.RenderTarget[1].BlendEnable.as_bool());
     }
 }
