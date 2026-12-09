@@ -67,6 +67,21 @@ fn intel_for(vendor: u32, wine: bool) -> (bool, bool) {
     (vendor == INTEL && !wine, vendor == INTEL)
 }
 
+/// A driver package version as Windows shows it (`32.0.101.9175`), from the value
+/// `IDXGIAdapter::CheckInterfaceSupport` gives: four 16-bit parts, the first highest.
+fn driver_version_text(umd: u64) -> String {
+    format!("{}.{}.{}.{}", umd >> 48, (umd >> 32) & 0xffff, (umd >> 16) & 0xffff, umd & 0xffff)
+}
+
+#[cfg(test)]
+#[test]
+fn driver_version_text_is_four_parts_highest_first() {
+    assert_eq!(driver_version_text(32 << 48 | 101 << 16 | 9175), "32.0.101.9175");
+    assert_eq!(driver_version_text(32 << 48 | 21045 << 16 | 29003), "32.0.21045.29003");
+    assert_eq!(driver_version_text(0), "0.0.0.0");
+    assert_eq!(driver_version_text(u64::MAX), "65535.65535.65535.65535");
+}
+
 #[cfg(test)]
 #[test]
 fn intel_host_is_vendor_8086_and_windows_only_for_the_driver_flag() {
@@ -3286,11 +3301,18 @@ fn create() -> windows::core::Result<Host> {
         // Before the translator is asked for anything (`no_live_quads_key` below, the
         // translation cache's key later): its default for an Intel card under Windows.
         larp_shader::emit::set_host_intel(vendor == INTEL);
+        // The driver package's version, for a report of a device removal or a compiler
+        // crash (under Wine the value is not the Vulkan driver's: not asked).
+        let driver = native
+            .then(|| adapter.as_ref().and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok()))
+            .flatten()
+            .map_or_else(|| "unknown".to_owned(), |umd| driver_version_text(umd as u64));
         tracing::info!(
             vendor = format_args!("{vendor:#06x}"),
             is_intel = is_intel(),
             intel_vendor = is_intel_vendor(),
             wine = !native,
+            driver = %driver,
             "host device: adapter vendor"
         );
         if is_intel() {
