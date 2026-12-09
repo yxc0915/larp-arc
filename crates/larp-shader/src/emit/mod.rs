@@ -123,7 +123,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_amd, set_host_max_wave, set_host_nvidia};
+pub use lower::{
+    host_float_bits, host_nvidia, host_uses_wave32, set_host_amd, set_host_intel,
+    set_host_max_wave, set_host_nvidia,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -436,13 +439,19 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// ran on (#353: Dyll-Dot found the form and wrote the switch; #430: 88 minutes on the
 /// RX 6950 XT). Why the driver faults on it is not known.
 ///
+/// On Intel Arc cards under Windows (a B580 in the report, #2246) Intel's compiler
+/// (`igc-default64.dll`) read a null pointer in `CreatePipelineState` of mesh and pixel
+/// pipelines, and the process ended while the pipelines were made; with every program in the
+/// other form (`LARP_NO_LIVE_QUADS=all`, set by hand) all 22,867 pipelines were made. So an
+/// Intel host under Windows takes them by default as an AMD one does.
+///
 /// The other form is the one a program falls back to when the first does not translate:
 /// a killed lane is no quad partner past the kill, so derivatives at the edge of an
 /// alpha-tested surface can differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
-    /// Not set, or not readable: every such program on an AMD host under Windows, none on another
-    /// (nor under Wine, [`live_quads_host`]).
+    /// Not set, or not readable: every such program on an AMD or Intel host under Windows, none
+    /// on another (nor under Wine, [`live_quads_host`]).
     ByHost,
     /// `0`, `off`, `none`, `false`, `no`.
     None,
@@ -505,9 +514,11 @@ fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
 
 impl NoLiveQuads {
     /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
-    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+    /// `host`: whether the host is one [`NoLiveQuads::ByHost`] takes programs on
+    /// ([`live_quads_host`]).
+    fn takes(&self, host: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd,
+            NoLiveQuads::ByHost => host,
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
@@ -516,9 +527,9 @@ impl NoLiveQuads {
 
     /// What the translation cache keys: nothing when no program is taken, so the keys of
     /// the hosts and runs it changes nothing for stay as they were.
-    fn key(&self, host_amd: bool) -> Option<String> {
+    fn key(&self, host: bool) -> Option<String> {
         match self {
-            NoLiveQuads::ByHost => host_amd.then(|| "all".to_owned()),
+            NoLiveQuads::ByHost => host.then(|| "all".to_owned()),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
             NoLiveQuads::Named(named) => {
@@ -545,18 +556,25 @@ pub fn no_live_quads_unread() -> &'static [String] {
 
 /// `LARP_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
 /// cache's key and the log: `all`, a list of hashes, or nothing. The host's vendor is read
-/// at each call (`set_host_amd`, when the host device is made), not kept.
+/// at each call (`set_host_amd` and `set_host_intel`, when the host device is made), not kept.
 pub fn no_live_quads_key() -> Option<String> {
     no_live_quads().key(live_quads_host())
 }
 
-/// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD card under Windows only. The
-/// device losses it avoids were AMD's Windows driver's (`amdxc64`); under Wine the programs go
-/// to vkd3d-proton and RADV/ACO, which run the first form, and the other form there gives the
-/// quad partners of killed lanes undefined derivatives (rainbow glass and lamps on an RX 9070 XT
-/// under Proton). As `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES`, measured on Windows only.
+/// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD or an Intel card, under Windows
+/// only. The device losses it avoids were AMD's Windows driver's (`amdxc64`) and the compiler
+/// crash Intel's (`igc-default64`, #2246); under Wine the programs go to vkd3d-proton and
+/// RADV/ACO or ANV, which run the first form, and the other form there gives the quad partners
+/// of killed lanes undefined derivatives (rainbow glass and lamps on an RX 9070 XT under
+/// Proton). As `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES`, measured on Windows only.
 fn live_quads_host() -> bool {
-    lower::host_is_amd() && !on_wine()
+    live_quads_host_for(lower::host_is_amd(), lower::host_is_intel(), on_wine())
+}
+
+/// [`live_quads_host`] of a host: whether its card is AMD's, whether Intel's, whether the
+/// process runs under Wine. Another vendor's host (NVIDIA) is never one.
+fn live_quads_host_for(amd: bool, intel: bool, wine: bool) -> bool {
+    (amd || intel) && !wine
 }
 
 /// [`translate`] with every pixel program's killed lanes leaving at the kill, whatever
@@ -1377,7 +1395,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod no_live_quads_tests {
-    use super::{NoLiveQuads, parse_no_live_quads, read_no_live_quads};
+    use super::{NoLiveQuads, live_quads_host_for, parse_no_live_quads, read_no_live_quads};
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
@@ -1486,5 +1504,79 @@ mod no_live_quads_tests {
                 assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
             }
         }
+    }
+
+    /// The default by vendor: AMD and Intel cards under Windows take every such program, any
+    /// other card (NVIDIA: neither flag set) and every card under Wine take none.
+    #[test]
+    fn the_default_takes_programs_on_amd_and_intel_under_windows_only() {
+        // (amd, intel, wine, taken)
+        let hosts = [
+            (false, false, false, false), // NVIDIA or unknown, Windows
+            (false, false, true, false),  // NVIDIA or unknown, Wine
+            (true, false, false, true),   // AMD, Windows
+            (true, false, true, false),   // AMD, Wine
+            (false, true, false, true),   // Intel, Windows
+            (false, true, true, false),   // Intel, Wine
+        ];
+        for (amd, intel, wine, taken) in hosts {
+            let host = live_quads_host_for(amd, intel, wine);
+            assert_eq!(host, taken, "amd={amd} intel={intel} wine={wine}");
+            let unset = parse_no_live_quads(None);
+            assert_eq!(unset, NoLiveQuads::ByHost);
+            assert_eq!(unset.takes(host, A), taken, "amd={amd} intel={intel} wine={wine}");
+            assert_eq!(unset.key(host).as_deref(), taken.then_some("all"), "amd={amd} intel={intel} wine={wine}");
+        }
+    }
+
+    /// An explicit value wins over the Intel default, as over the AMD one.
+    #[test]
+    fn an_explicit_value_wins_on_an_intel_host() {
+        let intel = live_quads_host_for(false, true, false);
+        assert!(intel);
+        for off in ["0", "off", "none", "false", "no"] {
+            let asked = parse_no_live_quads(Some(off));
+            assert!(!asked.takes(intel, A), "{off:?}");
+            assert_eq!(asked.key(intel), None, "{off:?}");
+        }
+        let named = parse_no_live_quads(Some("c10e7d95d8266d2a"));
+        assert!(named.takes(intel, A) && !named.takes(intel, B));
+        assert_eq!(named.key(intel).as_deref(), Some("c10e7d95d8266d2a"));
+        assert_eq!(parse_no_live_quads(Some("all")).key(intel).as_deref(), Some("all"));
+    }
+
+    /// What the translation cache is keyed with on a host that is not Intel's does not depend
+    /// on the Intel flag's existence: for every value, an NVIDIA host's and an AMD host's key
+    /// input is what it was when only AMD was asked (`amd && !wine`), and an Intel host's
+    /// default is keyed as an AMD host's is (`all`), so the two share translations.
+    #[test]
+    fn the_key_of_a_host_that_is_not_intel_is_unchanged() {
+        let before = |amd: bool, wine: bool| amd && !wine;
+        let values =
+            [None, Some("0"), Some("1"), Some("all"), Some("c10e7d95d8266d2a"), Some("junk"), Some("all,junk")];
+        for value in values {
+            let asked = parse_no_live_quads(value);
+            for amd in [false, true] {
+                for wine in [false, true] {
+                    let now = live_quads_host_for(amd, false, wine);
+                    assert_eq!(now, before(amd, wine), "amd={amd} wine={wine}");
+                    assert_eq!(asked.key(now), asked.key(before(amd, wine)), "{value:?} amd={amd} wine={wine}");
+                    for hash in [A, B] {
+                        assert_eq!(
+                            asked.takes(now, hash),
+                            asked.takes(before(amd, wine), hash),
+                            "{value:?} amd={amd} wine={wine}"
+                        );
+                    }
+                }
+            }
+        }
+        // NVIDIA, Windows, unset: no key input at all, as before the switch existed.
+        assert_eq!(parse_no_live_quads(None).key(live_quads_host_for(false, false, false)), None);
+        // Intel's default and AMD's are one key.
+        assert_eq!(
+            parse_no_live_quads(None).key(live_quads_host_for(false, true, false)),
+            parse_no_live_quads(None).key(live_quads_host_for(true, false, false)),
+        );
     }
 }
