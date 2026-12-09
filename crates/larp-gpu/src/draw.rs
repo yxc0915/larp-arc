@@ -4415,6 +4415,10 @@ impl State {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
             crate::list::note_dispatch_x(all(asked), all([x, y, z]));
         }
+        // (Nothing on a host that is no Intel adapter's; one program's dispatches on one.)
+        for stage in &p.stages {
+            crate::barriers::exposure_wait(list, &stage.shader.hash);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]
